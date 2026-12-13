@@ -1,11 +1,17 @@
+<div align="center">
+
+<img src="assets/icon.png" width="84" alt="SlimFrames icon" />
+
 # SlimFrames
+
+A lightweight, headless Windows screen recorder and instant replay daemon in a ~1.3 MB standalone executable. Built in Rust as a minimal OBS and ShadowPlay alternative for low-end PCs, laptops, and integrated graphics (such as Intel UHD / QuickSync), SlimFrames runs silently in the system tray with no preview window, browser panels, or OpenGL UI loop.
 
 [![CI](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml/badge.svg)](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/AgentNoobff/SlimFrames)](https://github.com/AgentNoobff/SlimFrames/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D6)
 
-A lightweight, headless Windows screen recorder and instant replay daemon in a ~1.3 MB standalone executable. Built in Rust as a minimal OBS and ShadowPlay alternative for low-end PCs, laptops, and integrated graphics (such as Intel UHD / QuickSync), SlimFrames runs silently in the system tray with no preview window, browser panels, or OpenGL UI loop.
+</div>
 
 ## Quick Start
 
@@ -15,17 +21,57 @@ A lightweight, headless Windows screen recorder and instant replay daemon in a ~
 
 Videos are saved to `%USERPROFILE%\Videos` by default.
 
-## Why SlimFrames
+## Tray Interface
 
-Most desktop recorders ship full studio interfaces, plugin runtimes, and live preview canvases that consume extra VRAM, CPU cycles, and disk space even when you only want instant replay or simple gameplay clips. SlimFrames keeps only the Windows capture and hardware encode path.
+SlimFrames stays out of the way in the Windows notification area. The tray icon indicates the current state at a glance, and clicking it opens the menu with live recording timers and configured hotkeys.
 
-| Aspect | SlimFrames | Full Studio Recorders |
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/tray-states-dark.png" />
+  <img src="assets/tray-states.png" alt="SlimFrames tray icon states" />
+</picture>
+
+</div>
+
+| Replay Buffer Active | Recording Active |
+| :---: | :---: |
+| ![Replay buffer tray menu](assets/tray-menu-replay.png) | ![Recording tray menu](assets/tray-menu-recording.png) |
+
+## Comparison
+
+Measured on Windows 11 with an Intel Core i3-8100 (4C/4T) and Intel UHD Graphics 630 at `1080p60` using identical settings in both apps (Intel QuickSync H.264, `12000` kbps VBR, `2`s keyframe interval, `0` B-frames, `48 kHz` WASAPI desktop audio, and a full `30`-second RAM replay buffer).
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/resource-usage-dark.png" />
+  <img src="assets/resource-usage.png" alt="SlimFrames vs OBS Studio resource usage comparison at 1080p60" />
+</picture>
+
+</div>
+
+| Metric (1080p60 QuickSync, 12 Mbps VBR) | SlimFrames | OBS Studio 32.1.1 |
 | --- | --- | --- |
-| Distribution | Single ~1.3 MB `.exe` (static CRT) | Multi-hundred MB installer and dependencies |
-| Interface | Native Win32 tray menu (`HWND_MESSAGE`) | Full GUI window with live preview rendering |
-| Frame pipeline | DXGI / WGC texture directly to `ID3D11VideoProcessor` NV12 | Scene compositor with multiple sources and shaders |
-| Replay + recording | Shares one active hardware encode session | Often duplicates work or stays heavy in background |
-| Game scheduling | Optional normal CPU and GPU priority (`game_priority`) | Can compete with games when GPU-bound |
+| Binary / install footprint | ~1.3 MB single `.exe` | Full studio install + browser runtime |
+| Idle CPU / RAM / GPU 3D | 0.00% / 19.6 MB / 0.0% | 2.51% / 152.4 MB / 8.2% |
+| Replay Buffer (30s full) CPU / RAM / GPU 3D | 3.30% / 255.5 MB / 21.3% | 6.46% / 207.6 MB / 44.3% |
+| Recording + Replay (60 fps) CPU / RAM / GPU 3D | 4.21% / 265.3 MB / 17.5% | 5.10% / 210.3 MB / 42.4% |
+
+With identical hardware settings, SlimFrames uses roughly half the CPU and half the 3D GPU overhead during replay buffering and eliminates idle background draw completely. Active replay RAM is slightly higher (~48 MB) because SlimFrames keeps a 24-surface D3D11 NV12 ring (~74 MB at 1080p) plus the full 30-second 12 Mbps packet ring in RAM. Starting a full MP4 recording on top of the active replay buffer reuses the same hardware encode session, adding roughly 0.9% CPU and 9.8 MB RAM.
+
+## Architecture
+
+Most desktop recorders run a full scene compositor and live preview canvas even when you only want background replay clips. SlimFrames keeps video frames in GPU memory from capture straight into Media Foundation H.264, sharing the resulting packets between the RAM replay ring and the file muxer.
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.png" />
+  <img src="assets/pipeline.png" alt="SlimFrames zero-readback GPU capture and encode pipeline" />
+</picture>
+
+</div>
 
 ## Features
 
@@ -103,7 +149,7 @@ The release executable is written to `target\release\slimframes.exe`.
 To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `window=TEXT`).
 
 ```powershell
-.\target\release\slimframes.exe --selftest 4 .\selftest.mp4 replay
+.\slimframes.exe --selftest 4 .\selftest.mp4 replay
 ```
 
 ## Contributing
