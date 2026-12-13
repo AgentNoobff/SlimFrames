@@ -1,0 +1,823 @@
+//! Hardware H.264 encoder producing VFR (or optional CFR) MP4 output.
+//!
+//! When no cursor overlay is needed, `push_frame` converts directly from the capture texture
+//! into an NV12 texture ring via `ID3D11VideoProcessor`. Otherwise it copies onto a BGRA canvas,
+//! draws the cursor quad, and converts to NV12 for Media Foundation H.264.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11RenderTargetView, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::IMFMediaType;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::core::Interface;
+
+use super::capture::WakeCallback;
+use super::cursor::{CursorOverlay, CursorSample, map_cursor_placement};
+use super::mf::{Aac, Converter, H264, Media, Mp4, Scaler, VideoEvent};
+pub use super::mf::list_hardware_encoders_early;
+use crate::capture::{Placement, placement};
+use crate::media::{self, Clock, Muxer, Packet, TICKS_PER_SECOND};
+
+/// NV12 texture ring (24 textures, ~74 MB at 1080p or ~33 MB at 720p).
+/// QuickSync with `LowLatencyMode = false` can hold ~14 surfaces in-flight, so 24 slots leave
+/// headroom for queued, in-flight, and keepalive surfaces.
+const FRAME_TEXTURES: usize = 24;
+const STOP_WAIT: Duration = Duration::from_secs(10);
+const VFR_KEEPALIVE: Duration = Duration::from_millis(300);
+
+pub struct EncoderSettings {
+    pub area: (u32, u32),
+    pub input: (u32, u32),
+    pub output: (u32, u32),
+    pub fps: u32,
+    pub bitrate: u32,
+    pub gop_seconds: u32,
+    pub audio: bool,
+    pub stretch_16_9: bool,
+    pub cfr: bool,
+    pub game_priority: bool,
+}
+
+type SizedScaler = ((u32, u32), Option<Com<Scaler>>);
+
+#[derive(Clone)]
+pub struct Com<T>(pub T);
+unsafe impl<T> Send for Com<T> {}
+unsafe impl<T> Sync for Com<T> {}
+
+pub type Outputs = media::Outputs<Com<Mp4>>;
+pub type PendingFile = media::PendingFile<Com<Mp4>>;
+
+impl Muxer for Com<Mp4> {
+    type Format = Com<IMFMediaType>;
+
+    fn create(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Mp4::create(path, &video.0, audio.map(|a| &a.0), start).map(Com).map_err(|e| e.to_string())
+    }
+
+    fn create_replay(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Mp4::create_replay(path, &video.0, audio.map(|a| &a.0), start).map(Com).map_err(|e| e.to_string())
+    }
+
+    fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
+        self.0.write(video, packet).map_err(|e| e.to_string())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        self.0.finish().map_err(|e| e.to_string())
+    }
+
+    fn finish_replay(self) -> Result<(), String> {
+        self.0.finish_replay().map_err(|e| e.to_string())
+    }
+}
+
+struct Canvas {
+    texture: Com<ID3D11Texture2D>,
+    target: Com<ID3D11RenderTargetView>,
+    context: Com<ID3D11DeviceContext>,
+    converter: Com<Converter>,
+    scaler: Option<SizedScaler>,
+    cursor: Option<Com<CursorOverlay>>,
+    direct_vp: bool,
+}
+
+struct FrameThrottle {
+    interval: i64,
+    tolerance: i64,
+    has_first: bool,
+    next_due: i64,
+}
+
+impl FrameThrottle {
+    fn new(fps: u32) -> Self {
+        let interval = TICKS_PER_SECOND / fps.max(1) as i64;
+        let tolerance = interval / 3;
+        Self { interval, tolerance, has_first: false, next_due: 0 }
+    }
+
+    fn accept(&mut self, started: bool, pts: i64) -> bool {
+        if !self.has_first {
+            self.has_first = true;
+            self.next_due = self.interval;
+            return true;
+        }
+        if !started {
+            return false;
+        }
+        if pts + self.tolerance < self.next_due {
+            return false;
+        }
+        // Keep VSync phase alignment across minor jitter, re-anchoring only after a full gap.
+        if pts >= self.next_due + self.interval {
+            self.next_due = pts + self.interval;
+        } else {
+            self.next_due += self.interval;
+        }
+        true
+    }
+}
+
+struct Inner {
+    textures: Vec<Com<ID3D11Texture2D>>,
+    clock: Arc<Clock>,
+    started: Arc<AtomicBool>,
+    encoded: AtomicU64,
+    lagged: AtomicU64,
+    stop: AtomicBool,
+    fps: u64,
+    gop_seconds: u32,
+    cfr: bool,
+    game_priority: bool,
+    queue: Mutex<FrameQueue>,
+    queued: Condvar,
+    output: Arc<Mutex<Outputs>>,
+    on_error: Option<WakeCallback>,
+}
+
+impl Inner {
+    fn record_error(&self, error: String) {
+        self.output.lock().unwrap().record_error(error);
+        if let Some(cb) = &self.on_error {
+            cb();
+        }
+    }
+}
+
+pub struct Encoder {
+    inner: Arc<Inner>,
+    gpu: Mutex<Canvas>,
+    throttle: Mutex<FrameThrottle>,
+    aac: Mutex<Option<Com<Aac>>>,
+    thread: Option<JoinHandle<()>>,
+    area: (u32, u32),
+    input: (u32, u32),
+    output: (u32, u32),
+    device: Com<ID3D11Device>,
+    stretch_16_9: bool,
+    encoder_name: String,
+    _media: Media,
+}
+
+impl Encoder {
+    pub fn new(
+        device: &ID3D11Device,
+        s: EncoderSettings,
+        clock: Arc<Clock>,
+        started: Arc<AtomicBool>,
+        outputs: Arc<Mutex<Outputs>>,
+        on_error: Option<WakeCallback>,
+    ) -> Result<Self, String> {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        super::sys::boost_gpu_device(device, s.game_priority);
+        let media = Media::start().map_err(|e| e.to_string())?;
+        Self::create(device, s, clock, started, outputs, on_error, media)
+    }
+
+    fn create(
+        device: &ID3D11Device,
+        s: EncoderSettings,
+        clock: Arc<Clock>,
+        started: Arc<AtomicBool>,
+        outputs: Arc<Mutex<Outputs>>,
+        on_error: Option<WakeCallback>,
+        media: Media,
+    ) -> Result<Self, String> {
+        let fps = s.fps.max(1);
+        let h264 = H264::new(device, s.output, fps, s.bitrate, s.gop_seconds)
+            .map_err(|e| format!("could not start the H.264 encoder: {e}"))?;
+        let encoder_name = h264.name.clone();
+        let aac = if s.audio { Some(Aac::new().map_err(|e| e.to_string())?) } else { None };
+        let audio_format = match &aac {
+            Some(aac) => Some(Com(aac.output_type().map_err(|e| e.to_string())?)),
+            None => None,
+        };
+        outputs.lock().unwrap().set_audio_format(audio_format);
+        let canvas = create_canvas(device, s.input, s.output).map_err(|e| e.to_string())?;
+        let textures = canvas.converter.0.textures().into_iter().map(Com).collect();
+        let inner = Arc::new(Inner {
+            textures,
+            clock,
+            started,
+            encoded: AtomicU64::new(0),
+            lagged: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            fps: fps as u64,
+            gop_seconds: s.gop_seconds,
+            cfr: s.cfr,
+            game_priority: s.game_priority,
+            queue: Mutex::new(FrameQueue::default()),
+            queued: Condvar::new(),
+            output: outputs,
+            on_error,
+        });
+
+        let h264 = Com(h264);
+        let thread = thread::Builder::new()
+            .name("video-encoder".into())
+            .spawn({
+                let inner = inner.clone();
+                move || encode_video(&inner, h264)
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            inner,
+            gpu: Mutex::new(canvas),
+            throttle: Mutex::new(FrameThrottle::new(fps)),
+            aac: Mutex::new(aac.map(Com)),
+            thread: Some(thread),
+            area: s.area,
+            input: s.input,
+            output: s.output,
+            device: Com(device.clone()),
+            stretch_16_9: s.stretch_16_9,
+            encoder_name,
+            _media: media,
+        })
+    }
+
+    pub fn push_frame(&self, source: &ID3D11Texture2D, (w, h): (u32, u32), region: Option<(u32, u32)>, cursor: Option<CursorSample>) {
+        if self.inner.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let started = self.inner.started.load(Ordering::Acquire);
+        let pts = if started { clock_ticks(self.inner.clock.elapsed()) } else { 0 };
+        if !self.throttle.lock().unwrap().accept(started, pts) {
+            return;
+        }
+        let Some(slot) = self.inner.queue.lock().unwrap().free_slot() else {
+            self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let placement = placement((w, h), self.input, region);
+        if let Err(e) = self.convert_to_slot(slot, source, (w, h), placement, cursor) {
+            self.inner.record_error(format!("the GPU could not convert the picture: {e}"));
+            return;
+        }
+        self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
+        self.inner.queued.notify_one();
+    }
+
+    fn convert_to_slot(
+        &self,
+        slot: usize,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+        placement: Placement,
+        cursor: Option<CursorSample>,
+    ) -> windows::core::Result<()> {
+        let mut gpu = self.gpu.lock().unwrap();
+        let gpu = &mut *gpu;
+        if cursor.is_none() && gpu.direct_vp {
+            if let Some((src_rect, dst_rect)) = direct_rects(size, self.input, self.output, &placement, self.stretch_16_9, self.area) {
+                if gpu.converter.0.convert_direct(slot, source, size, src_rect, dst_rect).is_ok() {
+                    unsafe { gpu.context.0.Flush() };
+                    return Ok(());
+                }
+                gpu.direct_vp = false;
+            }
+        }
+
+        let ctx = &gpu.context.0;
+        let mut scaled_rect = None;
+        unsafe {
+            match placement {
+                Placement::Copy => {
+                    ctx.CopyResource(&gpu.texture.0, source);
+                }
+                Placement::Scale => {
+                    let rect = place(size, self.input, self.stretch_16_9, self.area);
+                    if draw_scaled(&self.device.0, ctx, &gpu.texture.0, &mut gpu.scaler, source, size, self.input, rect) {
+                        scaled_rect = Some(rect);
+                    } else {
+                        copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, self.input, (0, 0));
+                    }
+                }
+                Placement::Crop(origin) => {
+                    copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, self.input, origin);
+                }
+            }
+            if let Some(sample) = cursor {
+                let origin = if let Placement::Crop(o) = placement { Some(o) } else { None };
+                let (cx, cy, scale) = map_cursor_placement(sample.x, sample.y, origin, scaled_rect, size);
+                if gpu.cursor.is_none() {
+                    gpu.cursor = CursorOverlay::new(&self.device.0).ok().map(Com);
+                }
+                if let Some(overlay) = gpu.cursor.as_mut() {
+                    let _ = overlay.0.draw(ctx, &gpu.target.0, self.input, sample, cx, cy, scale);
+                }
+            }
+            gpu.converter.0.convert(slot)?;
+            ctx.Flush();
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    pub fn push_audio(&self, pcm: &[u8]) {
+        let mut guard = self.aac.lock().unwrap();
+        let Some(aac) = guard.as_mut() else { return };
+        match aac.0.encode(pcm) {
+            Ok(packets) => self.inner.output.lock().unwrap().audio(packets),
+            Err(e) => self.inner.record_error(e.to_string()),
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.inner.encoded.load(Ordering::Relaxed), self.inner.lagged.load(Ordering::Relaxed))
+    }
+
+    pub fn finish(mut self) -> Option<PendingFile> {
+        self.stop_threads();
+        self.inner.output.lock().unwrap().take_file()
+    }
+
+    fn stop_threads(&mut self) {
+        self.inner.stop.store(true, Ordering::Release);
+        self.inner.queued.notify_all();
+        if let Some(t) = self.thread.take() {
+            let deadline = Instant::now() + STOP_WAIT;
+            while !t.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
+        if let Some(mut aac) = self.aac.lock().unwrap().take() {
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            if let Ok(packets) = aac.0.drain() {
+                self.inner.output.lock().unwrap().audio(packets);
+            }
+            if com {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.thread.is_some() || self.aac.lock().unwrap().is_some() {
+            self.stop_threads();
+            if let Some(file) = self.inner.output.lock().unwrap().take_file() {
+                let _ = file.finish();
+            }
+        }
+    }
+}
+
+fn draw_scaled(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    canvas: &ID3D11Texture2D,
+    scaler: &mut Option<SizedScaler>,
+    source: &ID3D11Texture2D,
+    size: (u32, u32),
+    input: (u32, u32),
+    placed: RECT,
+) -> bool {
+    if scaler.as_ref().is_none_or(|(made_for, _)| *made_for != size) {
+        let made = Scaler::new(device, canvas, size, input, placed).ok().map(Com);
+        *scaler = Some((size, made));
+    }
+    let Some((_, Some(scaler))) = scaler.as_ref() else { return false };
+    scaler.0.draw(ctx, source).is_ok()
+}
+
+fn direct_rects(
+    (w, h): (u32, u32),
+    input: (u32, u32),
+    output: (u32, u32),
+    placement: &Placement,
+    stretch_16_9: bool,
+    area: (u32, u32),
+) -> Option<(RECT, RECT)> {
+    match *placement {
+        Placement::Copy => Some((
+            RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 },
+            RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 },
+        )),
+        Placement::Crop((ox, oy)) => {
+            let (right, bottom) = ((ox + input.0).min(w), (oy + input.1).min(h));
+            if right <= ox || bottom <= oy {
+                return None;
+            }
+            let (cw, ch) = (right - ox, bottom - oy);
+            let src = RECT { left: ox as i32, top: oy as i32, right: right as i32, bottom: bottom as i32 };
+            let dst = if (cw, ch) == input {
+                RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 }
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: ((cw as u64 * output.0 as u64) / input.0.max(1) as u64).max(1) as i32,
+                    bottom: ((ch as u64 * output.1 as u64) / input.1.max(1) as u64).max(1) as i32,
+                }
+            };
+            Some((src, dst))
+        }
+        Placement::Scale => Some((
+            RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 },
+            place((w, h), output, stretch_16_9, area),
+        )),
+    }
+}
+
+fn copy_cropped(
+    ctx: &ID3D11DeviceContext,
+    dst: &ID3D11Texture2D,
+    target: &ID3D11RenderTargetView,
+    source: &ID3D11Texture2D,
+    (w, h): (u32, u32),
+    input: (u32, u32),
+    (left, top): (u32, u32),
+) {
+    let (right, bottom) = ((left + input.0).min(w), (top + input.1).min(h));
+    unsafe {
+        if (right.saturating_sub(left), bottom.saturating_sub(top)) != input {
+            ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        if right > left && bottom > top {
+            let region = D3D11_BOX { left, top, front: 0, right, bottom, back: 1 };
+            ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, source, 0, Some(&region));
+        }
+    }
+}
+
+fn place((w, h): (u32, u32), canvas: (u32, u32), stretch: bool, area: (u32, u32)) -> RECT {
+    if stretch && (w & !1, h & !1) == area {
+        RECT { left: 0, top: 0, right: canvas.0 as i32, bottom: canvas.1 as i32 }
+    } else {
+        fit((w, h), canvas)
+    }
+}
+
+fn fit((w, h): (u32, u32), (cw, ch): (u32, u32)) -> RECT {
+    let (w, h, cw, ch) = (u64::from(w.max(1)), u64::from(h.max(1)), u64::from(cw), u64::from(ch));
+    let (fw, fh) = if w <= cw && h <= ch {
+        (w, h)
+    } else if cw * h <= ch * w {
+        (cw, h * cw / w)
+    } else {
+        (w * ch / h, ch)
+    };
+    let (left, top) = ((cw - fw) / 2, (ch - fh) / 2);
+    RECT { left: left as i32, top: top as i32, right: (left + fw) as i32, bottom: (top + fh) as i32 }
+}
+
+fn create_canvas(device: &ID3D11Device, (w, h): (u32, u32), output: (u32, u32)) -> windows::core::Result<Canvas> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    let mut target = None;
+    unsafe {
+        let _ = device.GetImmediateContext()?.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        let texture = texture.as_ref().expect("CreateTexture2D returned no texture");
+        device.CreateRenderTargetView(texture, None, Some(&mut target))?;
+    }
+    let texture = texture.expect("CreateTexture2D returned no texture");
+    let converter = Converter::new(device, &texture, (w, h), output, FRAME_TEXTURES)?;
+    Ok(Canvas {
+        texture: Com(texture),
+        target: Com(target.expect("CreateRenderTargetView returned no view")),
+        context: Com(unsafe { device.GetImmediateContext()? }),
+        converter: Com(converter),
+        scaler: None,
+        cursor: None,
+        direct_vp: true,
+    })
+}
+
+fn clock_ticks(elapsed: Duration) -> i64 {
+    (elapsed.as_nanos() / 100).min(i64::MAX as u128) as i64
+}
+
+#[derive(Default)]
+struct FrameQueue {
+    frames: VecDeque<(i64, usize)>,
+    in_flight: VecDeque<usize>,
+    last_slot: Option<usize>,
+    next: usize,
+}
+
+impl FrameQueue {
+    fn free_slot(&mut self) -> Option<usize> {
+        for _ in 0..FRAME_TEXTURES {
+            let slot = self.next;
+            self.next = (slot + 1) % FRAME_TEXTURES;
+            if !self.frames.iter().any(|&(_, s)| s == slot)
+                && !self.in_flight.contains(&slot)
+                && self.last_slot != Some(slot)
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn take(&mut self) -> Option<(i64, usize)> {
+        let frame = self.frames.pop_front()?;
+        self.last_slot = Some(frame.1);
+        Some(frame)
+    }
+}
+
+enum FrameAction {
+    Push(i64, usize),
+    Stop,
+    CheckEvents,
+}
+
+fn keepalive_interval(inner: &Inner) -> Duration {
+    if inner.cfr {
+        Duration::from_nanos(1_000_000_000 / inner.fps.max(1)).max(Duration::from_millis(1))
+    } else {
+        VFR_KEEPALIVE
+    }
+}
+
+fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameAction {
+    let mut queue = inner.queue.lock().unwrap();
+    if let Some((pts, slot)) = queue.take() {
+        return FrameAction::Push(pts, slot);
+    }
+    if inner.stop.load(Ordering::Acquire) {
+        return FrameAction::Stop;
+    }
+    let now = Instant::now();
+    if now >= *keepalive_deadline {
+        if let Some(slot) = queue.last_slot {
+            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), slot);
+        }
+        *keepalive_deadline = now + keepalive_interval(inner);
+    }
+    let wait = if queue.in_flight.is_empty() {
+        keepalive_deadline.saturating_duration_since(now)
+    } else {
+        // Drain HaveOutput events promptly while surfaces are in flight.
+        keepalive_deadline.saturating_duration_since(now).min(Duration::from_millis(2))
+    };
+    let (mut queue, result) = inner.queued.wait_timeout(queue, wait).unwrap();
+    if let Some((pts, slot)) = queue.take() {
+        return FrameAction::Push(pts, slot);
+    }
+    if inner.stop.load(Ordering::Acquire) {
+        return FrameAction::Stop;
+    }
+    if !queue.in_flight.is_empty() {
+        return FrameAction::CheckEvents;
+    }
+    if result.timed_out() {
+        if let Some(slot) = queue.last_slot {
+            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), slot);
+        }
+        *keepalive_deadline = Instant::now() + keepalive_interval(inner);
+    }
+    FrameAction::CheckEvents
+}
+
+fn encode_video(inner: &Inner, h264: Com<H264>) {
+    let h264 = h264.0;
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _mm = super::sys::boost_capture_thread(inner.game_priority);
+    inner.clock.restart();
+    inner.started.store(true, Ordering::Release);
+    let fps = inner.fps as i64;
+    let duration = TICKS_PER_SECOND / fps;
+    let gop_ticks = inner.gop_seconds as i64 * TICKS_PER_SECOND;
+    let mut last_pushed_pts: Option<i64> = None;
+    let mut last_keyframe_push_pts: Option<i64> = None;
+    let mut draining = false;
+    let mut need_input = false;
+    let mut keepalive_deadline = Instant::now() + keepalive_interval(inner);
+    loop {
+        loop {
+            let ev = if !need_input || draining {
+                match h264.next_event() {
+                    Ok(event) => Some(event),
+                    Err(e) => {
+                        inner.record_error(e.to_string());
+                        return;
+                    }
+                }
+            } else {
+                match h264.try_next_event() {
+                    Ok(event) => event,
+                    Err(e) => {
+                        inner.record_error(e.to_string());
+                        return;
+                    }
+                }
+            };
+            let Some(event) = ev else { break };
+            match event {
+                VideoEvent::NeedInput if !draining => {
+                    need_input = true;
+                }
+                VideoEvent::HaveOutput => match h264.pull() {
+                    Ok(Some(packet)) => {
+                        inner.queue.lock().unwrap().in_flight.pop_front();
+                        inner.output.lock().unwrap().video(packet, || h264.output_type().map(Com).map_err(|e| e.to_string()));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        inner.record_error(e.to_string());
+                        return;
+                    }
+                },
+                VideoEvent::Drained => return,
+                _ => {}
+            }
+        }
+
+        if !need_input || draining {
+            continue;
+        }
+
+        match poll_or_wait_frame(inner, &mut keepalive_deadline) {
+            FrameAction::Push(raw_pts, slot) => {
+                let pts = raw_pts.max(last_pushed_pts.map_or(0, |p| p + 1));
+                let gop_due = last_keyframe_push_pts.is_none_or(|last| pts - last >= gop_ticks);
+                let requested = inner.output.lock().unwrap().take_keyframe_request();
+                if gop_due || requested {
+                    h264.force_keyframe();
+                    last_keyframe_push_pts = Some(pts);
+                }
+                let texture = &inner.textures[slot].0;
+                if let Err(e) = h264.push(texture, pts, duration) {
+                    inner.record_error(e.to_string());
+                    return;
+                }
+                inner.queue.lock().unwrap().in_flight.push_back(slot);
+                last_pushed_pts = Some(pts);
+                inner.encoded.fetch_add(1, Ordering::Relaxed);
+                need_input = false;
+                keepalive_deadline = Instant::now() + keepalive_interval(inner);
+            }
+            FrameAction::Stop => {
+                draining = true;
+                if h264.drain().is_err() {
+                    return;
+                }
+            }
+            FrameAction::CheckEvents => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(r: RECT) -> (i32, i32, i32, i32) {
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    #[test]
+    fn the_canvas_turns_on_the_device_lock_itself() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice};
+        unsafe {
+            let mut device = None;
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            if D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None).is_err() {
+                return eprintln!("skipped, no GPU");
+            }
+            let device = device.unwrap();
+            let lock = device.GetImmediateContext().unwrap().cast::<ID3D11Multithread>().unwrap();
+            assert!(!lock.GetMultithreadProtected().as_bool());
+            if let Err(e) = create_canvas(&device, (320, 180), (320, 180)) {
+                return eprintln!("skipped, no GPU video processor: {e}");
+            }
+            assert!(lock.GetMultithreadProtected().as_bool());
+        }
+    }
+
+    #[test]
+    fn a_slot_is_never_reused_while_queued_or_in_flight_or_last_slot() {
+        let mut queue = FrameQueue::default();
+        for n in 0..2000i64 {
+            if let Some(slot) = queue.free_slot() {
+                assert!(!queue.frames.iter().any(|&(_, s)| s == slot));
+                assert!(!queue.in_flight.contains(&slot));
+                assert_ne!(queue.last_slot, Some(slot));
+                queue.frames.push_back((n, slot));
+            }
+            if n % 3 == 0 && let Some((_, s)) = queue.take() {
+                queue.in_flight.push_back(s);
+            }
+            if n % 4 == 0 {
+                queue.in_flight.pop_front();
+            }
+        }
+        // Filling all remaining slots returns None until an in-flight frame is pulled.
+        let mut q = FrameQueue::default();
+        for i in 0..FRAME_TEXTURES {
+            let s = q.free_slot().expect("slot available");
+            q.frames.push_back((i as i64, s));
+        }
+        assert_eq!(q.free_slot(), None);
+        let (_, s0) = q.take().unwrap();
+        // Still busy as last_slot, including duplicate keepalive entries in in_flight.
+        q.in_flight.push_back(s0);
+        q.in_flight.push_back(s0);
+        assert_eq!(q.free_slot(), None);
+        let (_, s1) = q.take().unwrap();
+        q.in_flight.push_back(s1);
+        // Popping once leaves the duplicate s0 still in_flight, so s0 stays protected.
+        assert_eq!(q.in_flight.pop_front(), Some(s0));
+        assert_eq!(q.free_slot(), None);
+        // Popping the second s0 frees s0 completely.
+        assert_eq!(q.in_flight.pop_front(), Some(s0));
+        assert_eq!(q.free_slot(), Some(s0));
+    }
+
+    #[test]
+    fn frame_throttle_caps_bursts_while_allowing_minor_jitter() {
+        let mut gate = FrameThrottle::new(60);
+        // Initial frame before started=true is accepted once and duplicates are skipped.
+        assert!(gate.accept(false, 0));
+        assert!(!gate.accept(false, 0));
+        // Cap a 240 Hz burst to ~60 fps once started.
+        let mut accepted = 0;
+        for i in 1..=240 {
+            let pts = i * TICKS_PER_SECOND / 240;
+            if gate.accept(true, pts) {
+                accepted += 1;
+            }
+        }
+        assert!(accepted <= 60, "expected <= 60 frames in 1s, got {accepted}");
+        assert!(accepted >= 58, "expected ~60 frames in 1s, got {accepted}");
+        // Slight jitter (e.g. 18.7 ms late then back to 33.3 ms VSync) must not drop the next frame.
+        let mut jitter = FrameThrottle::new(60);
+        assert!(jitter.accept(true, 0));
+        assert!(jitter.accept(true, 187_000));
+        assert!(jitter.accept(true, 333_333));
+    }
+
+    #[test]
+    fn direct_rects_handle_copy_crop_and_scale() {
+        let full = direct_rects((1920, 1080), (1920, 1080), (1280, 720), &Placement::Copy, false, (1920, 1080)).unwrap();
+        assert_eq!((rect(full.0), rect(full.1)), ((0, 0, 1920, 1080), (0, 0, 1280, 720)));
+        let crop = direct_rects((1920, 1080), (960, 540), (960, 540), &Placement::Crop((480, 270)), false, (960, 540)).unwrap();
+        assert_eq!((rect(crop.0), rect(crop.1)), ((480, 270, 1440, 810), (0, 0, 960, 540)));
+        let stretch = direct_rects((1350, 1080), (1920, 1080), (1280, 720), &Placement::Scale, true, (1350, 1080)).unwrap();
+        assert_eq!((rect(stretch.0), rect(stretch.1)), ((0, 0, 1350, 1080), (0, 0, 1280, 720)));
+        let empty = direct_rects((400, 200), (960, 540), (960, 540), &Placement::Crop((480, 270)), false, (960, 540));
+        assert!(empty.is_none());
+    }
+
+    #[test]
+    fn a_resized_window_is_scaled_down_to_fit_and_centred() {
+        let canvas = (1280, 720);
+        assert_eq!(rect(fit((1280, 720), canvas)), (0, 0, 1280, 720));
+        assert_eq!(rect(fit((2560, 1440), canvas)), (0, 0, 1280, 720));
+        assert_eq!(rect(fit((2560, 720), canvas)), (0, 180, 1280, 540));
+        assert_eq!(rect(fit((1280, 1440), canvas)), (320, 0, 960, 720));
+        assert_eq!(rect(fit((640, 360), canvas)), (320, 180, 960, 540));
+        assert_eq!(rect(fit((1600, 500), canvas)), (0, 160, 1280, 560));
+    }
+
+    #[test]
+    fn stretch_to_screen_fills_the_whole_canvas() {
+        let canvas = (1920, 1080);
+        let area = (1350, 1080);
+        assert_eq!(rect(place((1350, 1080), canvas, true, area)), (0, 0, 1920, 1080));
+        assert_eq!(rect(place((1351, 1081), canvas, true, area)), (0, 0, 1920, 1080));
+        assert_eq!(rect(place((2560, 1440), canvas, true, (2560, 1440))), (0, 0, 1920, 1080));
+        assert_eq!(rect(place((1350, 1080), canvas, false, area)), (285, 0, 1635, 1080));
+        assert_eq!(rect(place((640, 360), canvas, false, (640, 360))), (640, 360, 1280, 720));
+        assert_eq!(rect(place((1440, 2560), (3840, 2160), true, (1440, 2560))), (0, 0, 3840, 2160));
+        assert_eq!(rect(place((1600, 1080), canvas, true, area)), (160, 0, 1760, 1080));
+        assert_eq!(rect(place((1000, 1080), canvas, true, area)), (460, 0, 1460, 1080));
+    }
+}

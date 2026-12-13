@@ -1,0 +1,4 @@
+# Windows: statically link the C runtime into slimframes.exe so it runs on fresh Windows
+# installs without requiring VCRUNTIME140.dll.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

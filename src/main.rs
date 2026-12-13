@@ -1,0 +1,143 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod capture;
+mod config;
+mod daemon;
+mod hotkeys;
+mod media;
+mod mp4;
+mod tray;
+mod win;
+use win as platform;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+const ICON_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon64.rgba"));
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--selftest") {
+        platform::sys::attach_console();
+        std::process::exit(match selftest(&args[2..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("selftest failed: {e}");
+                1
+            }
+        });
+    }
+
+    if let Err(e) = daemon::run() {
+        platform::sys::flash(&format!("SlimFrames failed: {e}"), false);
+        std::thread::sleep(Duration::from_secs(2));
+        std::process::exit(1);
+    }
+}
+
+/// Records the first monitor plus system audio without UI, using the same GPU pipeline as the daemon.
+///
+/// Usage is `--selftest [seconds] [out.mp4] [pause] [720] [replay] [region] [window=TEXT]`.
+fn selftest(args: &[String]) -> Result<(), String> {
+    let seconds = selftest_seconds(args.first().map(String::as_str));
+    let out = args.get(1).map_or_else(|| PathBuf::from("selftest.mp4"), PathBuf::from);
+    let pause = args.iter().any(|a| a == "pause");
+    let replay = args.iter().any(|a| a == "replay");
+    let cfr = args.iter().any(|a| a == "cfr");
+    let region = args.iter().any(|a| a == "region").then_some(config::Region { x: 480, y: 270, width: 960, height: 540 });
+    let resolution = if args.iter().any(|a| a == "720") { config::Resolution::P720 } else { config::Resolution::P1080 };
+
+    let window = args.iter().find_map(|a| a.strip_prefix("window="));
+    let source = capture::list_sources()
+        .into_iter()
+        .find(|s| window.is_none_or(|w| matches!(s.id, capture::SourceId::Window(_)) && s.label.contains(w)))
+        .ok_or("no capture sources")?;
+
+    let system = audio::Input::start(audio::InputKind::System, None, 1.0);
+    let session = capture::Session::start(
+        capture::SessionOptions {
+            source: source.id,
+            fps: 60,
+            cursor: true,
+            cfr,
+            game_priority: true,
+            record: Some(capture::RecordConfig {
+                quality: config::Quality::Medium,
+                resolution,
+                keyframe_interval: 2,
+                stretch_16_9: false,
+                audio: true,
+                region,
+            }),
+        },
+        None,
+    )?;
+    {
+        let mut outputs = session.shared.outputs.lock().unwrap();
+        outputs.start_file(out.clone());
+        outputs.set_replay(replay.then_some(3));
+    }
+    let shared = session.shared.clone();
+    let mixer = audio::Mixer::start(
+        vec![system.shared.clone()],
+        shared.encoder_ready.clone(),
+        shared.clock.clone(),
+        move |pcm| {
+            if let Some(enc) = shared.encoder.lock().unwrap().as_ref() {
+                enc.push_audio(pcm);
+            }
+        },
+    );
+    let third = Duration::from_secs_f64(seconds / 3.0);
+    std::thread::sleep(third);
+    if pause {
+        session.shared.outputs.lock().unwrap().set_file_paused(true);
+    }
+    std::thread::sleep(third);
+    session.shared.outputs.lock().unwrap().set_file_paused(false);
+    std::thread::sleep(third);
+    let replay = replay.then(|| session.shared.outputs.lock().unwrap().replay());
+    drop(mixer);
+
+    let captured = session.shared.frames.load(std::sync::atomic::Ordering::Relaxed);
+    let sizes = *session.shared.sizes.lock().unwrap();
+    let (encoder, err) = session.stop();
+    let encoder = encoder.ok_or_else(|| err.unwrap_or_else(|| "no frames captured".into()))?;
+    let (encoded, lagged) = encoder.stats();
+    let encoder_name = encoder.name().to_owned();
+    encoder.finish().ok_or("nothing was recorded")?.finish()?;
+    if let Some(replay) = replay {
+        let path = out.with_file_name(format!("{}-replay.mp4", out.file_stem().unwrap_or_default().display()));
+        println!("replay: {}", replay?.save(path)?.display());
+    }
+    println!("source: {}", source.label);
+    println!("sizes (capture, output): {sizes:?}");
+    println!("encoder: {encoder_name}");
+    println!("captured frames: {captured}");
+    println!("encoded: {encoded}  lagged: {lagged}");
+    println!("file: {}", out.display());
+    if let Some(e) = system.shared.error() {
+        println!("system audio error: {e}");
+    }
+    Ok(())
+}
+
+fn selftest_seconds(arg: Option<&str>) -> f64 {
+    arg.and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(5.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_self_test_lasts_a_positive_time() {
+        assert_eq!(selftest_seconds(Some("6")), 6.0);
+        assert_eq!(selftest_seconds(Some("2.5")), 2.5);
+        for bad in ["-5", "0", "nan", "inf", "x"] {
+            assert_eq!(selftest_seconds(Some(bad)), 5.0, "{bad}");
+        }
+        assert_eq!(selftest_seconds(None), 5.0);
+    }
+}

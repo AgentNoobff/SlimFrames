@@ -1,0 +1,235 @@
+//! Draws the app icon and embeds it in the executable.
+//!
+//! Writes raw 64x64 RGBA for the tray icon and a multi-size .ico embedded as the
+//! Windows executable resource.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+/// Renders the icon at `size`x`size` as straight-alpha RGBA, with 4x4 supersampling.
+fn render(size: u32) -> Vec<u8> {
+    const SS: u32 = 4;
+    let s = size as f32;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc = [0f32; 4]; // premultiplied
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) / s;
+                    let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) / s;
+                    let [r, g, b, a] = shade(px, py);
+                    acc[0] += r * a;
+                    acc[1] += g * a;
+                    acc[2] += b * a;
+                    acc[3] += a;
+                }
+            }
+            let n = (SS * SS) as f32;
+            let a = acc[3] / n;
+            let i = ((y * size + x) * 4) as usize;
+            if a > 0.0 {
+                for c in 0..3 {
+                    out[i + c] = ((acc[c] / n / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            out[i + 3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+fn rounded_box_sdf(dx: f32, dy: f32, half: f32, radius: f32) -> f32 {
+    let qx = (dx.abs() - (half - radius)).max(0.0);
+    let qy = (dy.abs() - (half - radius)).max(0.0);
+    (qx * qx + qy * qy).sqrt() - radius
+}
+
+/// Color at normalized coordinates (dark slate tile, teal border, coral record dot).
+fn shade(x: f32, y: f32) -> [f32; 4] {
+    let (dx, dy) = (x - 0.5, y - 0.5);
+    let d = (dx * dx + dy * dy).sqrt();
+    if d <= 0.115 {
+        return [0.93, 0.28, 0.37, 1.0];
+    }
+
+    let outer_frame = rounded_box_sdf(dx, dy, 0.34, 0.10);
+    let inner_frame = rounded_box_sdf(dx, dy, 0.24, 0.05);
+    if outer_frame <= 0.0 && inner_frame >= 0.0 {
+        return [0.12 + 0.02 * y, 0.80 - 0.18 * y, 0.68 + 0.20 * y, 1.0];
+    }
+
+    let tile = rounded_box_sdf(dx, dy, 0.45, 0.20);
+    if tile <= 0.0 {
+        return [0.10 + 0.05 * y, 0.12 + 0.06 * y, 0.16 + 0.08 * y, 1.0];
+    }
+    [0.0, 0.0, 0.0, 0.0]
+}
+
+/// Encodes RGBA images as an .ico with 32-bit BMP entries.
+fn ico(sizes: &[u32]) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| bmp_entry(size, &render(size))).collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (&size, data) in sizes.iter().zip(&images) {
+        let dim = if size >= 256 { 0 } else { size as u8 };
+        out.extend_from_slice(&[dim, dim, 0, 0, 1, 0, 32, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += data.len() as u32;
+    }
+    for data in images {
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+fn bmp_entry(size: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(size as i32).to_le_bytes());
+    out.extend_from_slice(&(size as i32 * 2).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in (0..size).rev() {
+        for x in 0..size {
+            let i = ((y * size + x) * 4) as usize;
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+        }
+    }
+    let mask_row = size.div_ceil(32) * 4;
+    out.resize(out.len() + (mask_row * size) as usize, 0);
+    out
+}
+
+fn compile_hlsl(source: &str, entry: &std::ffi::CStr, target: &std::ffi::CStr) -> Vec<u8> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Hmodule = *mut c_void;
+    type Farproc = *const c_void;
+    type D3dCompileFn = unsafe extern "system" fn(
+        src: *const u8,
+        src_len: usize,
+        name: *const u8,
+        defines: *const c_void,
+        include: *const c_void,
+        entry: *const u8,
+        target: *const u8,
+        flags1: u32,
+        flags2: u32,
+        code: *mut *mut ID3DBlob,
+        errors: *mut *mut ID3DBlob,
+    ) -> i32;
+
+    #[repr(C)]
+    struct ID3DBlob {
+        vtbl: *const ID3DBlobVtbl,
+    }
+    #[repr(C)]
+    struct ID3DBlobVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut ID3DBlob) -> u32,
+        get_buffer_pointer: unsafe extern "system" fn(*mut ID3DBlob) -> *const u8,
+        get_buffer_size: unsafe extern "system" fn(*mut ID3DBlob) -> usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> Hmodule;
+        fn GetProcAddress(module: Hmodule, name: *const u8) -> Farproc;
+    }
+
+    unsafe {
+        let dll = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr().cast());
+        assert!(!dll.is_null(), "failed to load d3dcompiler_47.dll");
+        let proc = GetProcAddress(dll, c"D3DCompile".as_ptr().cast());
+        assert!(!proc.is_null(), "D3DCompile not found in d3dcompiler_47.dll");
+        let d3d_compile: D3dCompileFn = std::mem::transmute(proc);
+
+        let mut code: *mut ID3DBlob = ptr::null_mut();
+        let mut errors: *mut ID3DBlob = ptr::null_mut();
+        const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+        let hr = d3d_compile(
+            source.as_ptr(),
+            source.len(),
+            c"cursor.hlsl".as_ptr().cast(),
+            ptr::null(),
+            ptr::null(),
+            entry.as_ptr().cast(),
+            target.as_ptr().cast(),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            &mut errors,
+        );
+        if hr < 0 {
+            let msg = if !errors.is_null() {
+                let vtbl = &*(*errors).vtbl;
+                let ptr = (vtbl.get_buffer_pointer)(errors);
+                let len = (vtbl.get_buffer_size)(errors);
+                let s = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+                (vtbl.release)(errors);
+                s
+            } else {
+                format!("HRESULT {hr:#010x}")
+            };
+            panic!("D3DCompile failed: {msg}");
+        }
+        if !errors.is_null() {
+            ((*(*errors).vtbl).release)(errors);
+        }
+        let vtbl = &*(*code).vtbl;
+        let ptr = (vtbl.get_buffer_pointer)(code);
+        let len = (vtbl.get_buffer_size)(code);
+        let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+        (vtbl.release)(code);
+        bytes
+    }
+}
+
+const CURSOR_VS_HLSL: &str = r#"
+cbuffer Rect : register(b0) {
+    float4 ndc;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    float2 corner = float2(id & 1, id >> 1);
+    VSOut o;
+    o.pos = float4(ndc.xy + corner * ndc.zw, 0.0, 1.0);
+    o.uv  = corner;
+    return o;
+}
+"#;
+
+const CURSOR_PS_HLSL: &str = r#"
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return tex.Sample(samp, uv);
+}
+"#;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    fs::write(out.join("icon64.rgba"), render(64)).unwrap();
+    fs::write(out.join("cursor_vs.dxbc"), compile_hlsl(CURSOR_VS_HLSL, c"main", c"vs_4_0")).unwrap();
+    fs::write(out.join("cursor_ps.dxbc"), compile_hlsl(CURSOR_PS_HLSL, c"main", c"ps_4_0")).unwrap();
+    let ico_path = out.join("icon.ico");
+    fs::write(&ico_path, ico(&[16, 24, 32, 48, 64, 256])).unwrap();
+
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ico_path.to_str().unwrap());
+    res.set("FileDescription", "SlimFrames");
+    res.set("ProductName", "SlimFrames");
+    res.compile().expect("embed Windows resources");
+}
