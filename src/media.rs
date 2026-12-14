@@ -21,19 +21,26 @@ pub struct Packet {
     pub key: bool,
 }
 
+/// Identifies which stream inside an MP4 container a packet belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stream {
+    Video,
+    Audio(usize),
+}
+
 /// Writes already encoded packets into an MP4 file.
 pub trait Muxer: Sized + Send {
     /// How an encoded stream is described to the muxer (codec, size, codec data...).
     type Format: Clone + Send;
 
     /// Creates the file, shifting packet times so it starts at `start` (a video keyframe).
-    fn create(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String>;
+    fn create(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String>;
     /// Creates a file for a complete in-RAM replay clip (can skip crash-safety fragmentation).
-    fn create_replay(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+    fn create_replay(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String> {
         Self::create(path, video, audio, start)
     }
     /// Writes a packet, skipping audio from before the file's start.
-    fn write(&self, video: bool, packet: &Packet) -> Result<(), String>;
+    fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String>;
     fn finish(self) -> Result<(), String>;
     fn finish_replay(self) -> Result<(), String> {
         self.finish()
@@ -114,11 +121,11 @@ pub struct Outputs<M: Muxer> {
     /// The recording asked for, and its file once a keyframe has arrived.
     path: Option<PathBuf>,
     file: Option<Paced<M>>,
-    /// Audio not yet in the file (either from the last second or since the recording was requested).
-    pending_audio: VecDeque<Packet>,
+    /// Audio not yet in the file per track (either from the last second or since recording was requested).
+    pending_audio: Vec<VecDeque<Packet>>,
     replay: Option<Ring>,
     video_format: Option<M::Format>,
-    audio_format: Option<M::Format>,
+    audio_formats: Vec<M::Format>,
     /// The encoder should make its next frame a keyframe, for a recording to start on.
     keyframe_wanted: bool,
     /// Why the recording failed, and why the encoder did (which outlives the recording).
@@ -142,10 +149,10 @@ impl<M: Muxer> Default for Outputs<M> {
         Self {
             path: None,
             file: None,
-            pending_audio: VecDeque::new(),
+            pending_audio: Vec::new(),
             replay: None,
             video_format: None,
-            audio_format: None,
+            audio_formats: Vec::new(),
             keyframe_wanted: false,
             error: None,
             encoder_error: None,
@@ -180,11 +187,11 @@ impl<M: Muxer> Outputs<M> {
             // subtracting the first pause twice at the next keyframe.
             self.paused_from = self.file_end;
             self.resuming = false;
-            self.pending_audio.clear();
+            self.pending_audio.iter_mut().for_each(VecDeque::clear);
         } else {
             // File resumes at the next keyframe, holding newer audio until then.
             (self.resuming, self.keyframe_wanted) = (true, true);
-            self.pending_audio.clear();
+            self.pending_audio.iter_mut().for_each(VecDeque::clear);
         }
     }
 
@@ -223,15 +230,18 @@ impl<M: Muxer> Outputs<M> {
         let video_format = self.video_format.clone().ok_or_else(empty)?;
         Ok(Replay {
             video_format,
-            audio_format: self.audio_format.clone(),
+            audio_formats: self.audio_formats.clone(),
             video: ring.video.iter().cloned().collect(),
-            audio: ring.audio.iter().cloned().collect(),
+            audio: ring.audio.iter().map(|q| q.iter().cloned().collect()).collect(),
         })
     }
 
     /// Set by the encoder before any audio packet.
-    pub fn set_audio_format(&mut self, format: Option<M::Format>) {
-        self.audio_format = format;
+    pub fn set_audio_formats(&mut self, formats: Vec<M::Format>) {
+        if self.pending_audio.len() < formats.len() {
+            self.pending_audio.resize_with(formats.len(), VecDeque::new);
+        }
+        self.audio_formats = formats;
     }
 
     pub fn take_keyframe_request(&mut self) -> bool {
@@ -253,11 +263,13 @@ impl<M: Muxer> Outputs<M> {
         if let (Some(path), None, None, true, false, Some(video)) =
             (&self.path, &self.file, &self.error, packet.key, self.paused, &self.video_format)
         {
-            match Paced::create(path, video, self.audio_format.as_ref(), packet.time) {
+            match Paced::create(path, video, &self.audio_formats, packet.time) {
                 Ok(file) => {
-                    for audio in self.pending_audio.drain(..) {
-                        if let Err(e) = file.write(false, &audio) {
-                            self.error.get_or_insert(e);
+                    for (track, queue) in self.pending_audio.iter_mut().enumerate() {
+                        for audio in queue.drain(..) {
+                            if let Err(e) = file.write(Stream::Audio(track), &audio) {
+                                self.error.get_or_insert(e);
+                            }
                         }
                     }
                     (self.file, self.file_start, self.file_end, self.resuming) = (Some(file), packet.time, packet.time, false);
@@ -271,12 +283,15 @@ impl<M: Muxer> Outputs<M> {
             // Skip the paused interval so the file continues smoothly from where it left off.
             self.skipped += packet.time - self.file_end;
             (self.resuming, self.resumed_at) = (false, packet.time);
-            for audio in std::mem::take(&mut self.pending_audio) {
-                self.write_file(false, &audio);
+            let pending = self.pending_audio.iter_mut().map(std::mem::take).collect::<Vec<_>>();
+            for (track, queue) in pending.into_iter().enumerate() {
+                for audio in queue {
+                    self.write_file(Stream::Audio(track), &audio);
+                }
             }
         }
         if !self.paused && !self.resuming {
-            self.write_file(true, &packet);
+            self.write_file(Stream::Video, &packet);
             self.file_end = self.file_end.max(packet.time + packet.duration);
         }
         if let Some(ring) = &mut self.replay
@@ -286,7 +301,10 @@ impl<M: Muxer> Outputs<M> {
         }
     }
 
-    pub fn audio(&mut self, packets: Vec<Packet>) {
+    pub fn audio(&mut self, track: usize, packets: Vec<Packet>) {
+        if self.pending_audio.len() <= track {
+            self.pending_audio.resize_with(track + 1, VecDeque::new);
+        }
         for packet in packets {
             // Audio arrives slightly after video, so audio captured before a pause is kept even if
             // delivered right after pausing.
@@ -294,21 +312,22 @@ impl<M: Muxer> Outputs<M> {
             match &self.file {
                 // Sound made while paused is not recorded.
                 _ if self.paused && paused => {}
-                Some(_) if !paused => self.write_file(false, &packet),
+                Some(_) if !paused => self.write_file(Stream::Audio(track), &packet),
                 // Held while resuming until the next keyframe starts the file again.
-                Some(_) => self.pending_audio.push_back(packet.clone()),
+                Some(_) => self.pending_audio[track].push_back(packet.clone()),
                 None => {
-                    self.pending_audio.push_back(packet.clone());
+                    let queue = &mut self.pending_audio[track];
+                    queue.push_back(packet.clone());
                     // Without a recording waiting for its keyframe, a second is plenty.
                     if self.path.is_none() || self.error.is_some() {
-                        while self.pending_audio.front().is_some_and(|p| p.time < packet.time - TICKS_PER_SECOND) {
-                            self.pending_audio.pop_front();
+                        while queue.front().is_some_and(|p| p.time < packet.time - TICKS_PER_SECOND) {
+                            queue.pop_front();
                         }
                     }
                 }
             }
             if let Some(ring) = &mut self.replay {
-                ring.push_audio(packet);
+                ring.push_audio(track, packet);
             }
         }
     }
@@ -326,13 +345,17 @@ impl<M: Muxer> Outputs<M> {
 
     /// Writes `packet` to the file if open, subtracting paused time and dropping late audio from
     /// the last pause so it does not overlap subsequent audio.
-    fn write_file(&mut self, video: bool, packet: &Packet) {
+    fn write_file(&mut self, stream: Stream, packet: &Packet) {
         let Some(file) = &self.file else { return };
-        if !video && (self.paused_from..self.resumed_at).contains(&packet.time) {
+        if !matches!(stream, Stream::Video) && (self.paused_from..self.resumed_at).contains(&packet.time) {
             return;
         }
         let time = packet.time - self.skipped;
-        let result = if self.skipped == 0 { file.write(video, packet) } else { file.write(video, &Packet { time, ..packet.clone() }) };
+        let result = if self.skipped == 0 {
+            file.write(stream, packet)
+        } else {
+            file.write(stream, &Packet { time, ..packet.clone() })
+        };
         if let Err(e) = result {
             self.error.get_or_insert(e);
         }
@@ -348,25 +371,25 @@ struct Paced<M: Muxer> {
 }
 
 impl<M: Muxer> Paced<M> {
-    fn create(path: &Path, video: &M::Format, audio: Option<&M::Format>, start: i64) -> Result<Self, String> {
+    fn create(path: &Path, video: &M::Format, audio: &[M::Format], start: i64) -> Result<Self, String> {
         Ok(Self { muxer: M::create(path, video, audio, start)?, held: Mutex::new(None) })
     }
 
-    fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
-        if !video {
-            return self.muxer.write(false, packet);
+    fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
+        if !matches!(stream, Stream::Video) {
+            return self.muxer.write(stream, packet);
         }
         let Some(previous) = self.held.lock().unwrap().replace(packet.clone()) else { return Ok(()) };
         let gap = packet.time - previous.time;
         let duration = if gap > 0 { gap } else { previous.duration };
-        self.muxer.write(true, &Packet { duration, ..previous })
+        self.muxer.write(Stream::Video, &Packet { duration, ..previous })
     }
 
     /// Writes the last video packet, with its own duration (unless writing has failed already),
     /// and finishes the file.
     fn finish(self, failed: bool) -> Result<(), String> {
         let last = self.held.into_inner().unwrap().filter(|_| !failed);
-        let written = last.map_or(Ok(()), |last| self.muxer.write(true, &last));
+        let written = last.map_or(Ok(()), |last| self.muxer.write(Stream::Video, &last));
         let finished = self.muxer.finish();
         written.and(finished)
     }
@@ -402,14 +425,14 @@ struct Ring {
     /// 100 ns units.
     length: i64,
     video: VecDeque<Packet>,
-    audio: VecDeque<Packet>,
+    audio: Vec<VecDeque<Packet>>,
     /// A keyframe was asked for and has not come yet.
     asked: bool,
 }
 
 impl Ring {
     fn new(length: i64) -> Self {
-        Self { length, video: VecDeque::new(), audio: VecDeque::new(), asked: false }
+        Self { length, video: VecDeque::new(), audio: Vec::new(), asked: false }
     }
 
     /// Keeps `packet` and returns true if a keyframe should be requested. Old video is trimmed one
@@ -439,20 +462,30 @@ impl Ring {
         ask
     }
 
-    fn push_audio(&mut self, packet: Packet) {
-        self.audio.push_back(packet);
-        self.trim_audio();
+    fn push_audio(&mut self, track: usize, packet: Packet) {
+        if self.audio.len() <= track {
+            self.audio.resize_with(track + 1, VecDeque::new);
+        }
+        self.audio[track].push_back(packet);
+        self.trim_audio_track(track);
     }
 
     /// Audio from before the first video frame is of no use, nor is audio older than `length`.
     fn trim_audio(&mut self) {
-        let start = match (self.video.front(), self.audio.back()) {
+        for track in 0..self.audio.len() {
+            self.trim_audio_track(track);
+        }
+    }
+
+    fn trim_audio_track(&mut self, track: usize) {
+        let queue = &mut self.audio[track];
+        let start = match (self.video.front(), queue.back()) {
             (Some(video), _) => video.time,
             (None, Some(audio)) => audio.time - self.length,
             (None, None) => return,
         };
-        while self.audio.front().is_some_and(|p| p.time < start) {
-            self.audio.pop_front();
+        while queue.front().is_some_and(|p| p.time < start) {
+            queue.pop_front();
         }
     }
 }
@@ -460,9 +493,9 @@ impl Ring {
 /// A copy of the replay buffer.
 pub struct Replay<M: Muxer> {
     video_format: M::Format,
-    audio_format: Option<M::Format>,
+    audio_formats: Vec<M::Format>,
     video: Vec<Packet>,
-    audio: Vec<Packet>,
+    audio: Vec<Vec<Packet>>,
 }
 
 impl<M: Muxer> Replay<M> {
@@ -475,18 +508,29 @@ impl<M: Muxer> Replay<M> {
                 self.video[i - 1].duration = gap;
             }
         }
-        let file = M::create_replay(&path, &self.video_format, self.audio_format.as_ref(), start)?;
-        // Interleaved by time, the order a player reads them in.
-        let (mut audio, mut video) = (self.audio.iter().peekable(), self.video.iter().peekable());
+        let file = M::create_replay(&path, &self.video_format, &self.audio_formats, start)?;
+        // K-way chronological merge across video and every audio track.
+        let mut video_pos = 0usize;
+        let mut audio_pos = vec![0usize; self.audio.len()];
         loop {
-            let is_video = match (audio.peek(), video.peek()) {
-                (Some(a), Some(v)) => v.time <= a.time,
-                (Some(_), None) => false,
-                (None, Some(_)) => true,
-                (None, None) => break,
-            };
-            let packet = if is_video { video.next() } else { audio.next() };
-            if let Err(e) = file.write(is_video, packet.expect("peeked")) {
+            let mut next_video = self.video.get(video_pos).map(|p| (Stream::Video, p.time, p));
+            for (track, track_packets) in self.audio.iter().enumerate() {
+                if let Some(pkt) = track_packets.get(audio_pos[track]) {
+                    let take_audio = match next_video {
+                        None => true,
+                        Some((_, best_time, _)) => pkt.time < best_time,
+                    };
+                    if take_audio {
+                        next_video = Some((Stream::Audio(track), pkt.time, pkt));
+                    }
+                }
+            }
+            let Some((stream, _, packet)) = next_video else { break };
+            match stream {
+                Stream::Video => video_pos += 1,
+                Stream::Audio(track) => audio_pos[track] += 1,
+            }
+            if let Err(e) = file.write(stream, packet) {
                 // Still finished, so the file is not left half written.
                 let _ = file.finish_replay();
                 return Err(e);
@@ -514,7 +558,7 @@ mod tests {
         for n in 0..seconds * 30 {
             let time = n * TICKS_PER_SECOND / 30;
             while audio <= time {
-                ring.push_audio(packet(audio, true));
+                ring.push_audio(0, packet(audio, true));
                 audio += audio_step;
             }
             ring.push_video(packet(time, n % 60 == 0));
@@ -527,12 +571,12 @@ mod tests {
     impl Muxer for Timing {
         type Format = Arc<Mutex<Vec<(i64, i64)>>>;
 
-        fn create(_: &Path, video: &Self::Format, _: Option<&Self::Format>, _: i64) -> Result<Self, String> {
+        fn create(_: &Path, video: &Self::Format, _: &[Self::Format], _: i64) -> Result<Self, String> {
             Ok(Self(video.clone()))
         }
 
-        fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
-            if video {
+        fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
+            if matches!(stream, Stream::Video) {
                 self.0.lock().unwrap().push((packet.time, packet.duration));
             }
             Ok(())
@@ -592,8 +636,8 @@ mod tests {
         let covered = newest.time - first.time;
         assert!(covered >= 20 * TICKS_PER_SECOND, "only {covered} covered");
         assert!(covered < 22 * TICKS_PER_SECOND, "{covered} kept: more than one keyframe interval too many");
-        assert!(ring.audio[0].time >= first.time, "audio from before the first frame was kept");
-        assert!(ring.audio[0].time - first.time < TICKS_PER_SECOND / 40, "audio at the start is missing");
+        assert!(ring.audio[0][0].time >= first.time, "audio from before the first frame was kept");
+        assert!(ring.audio[0][0].time - first.time < TICKS_PER_SECOND / 40, "audio at the start is missing");
     }
 
     #[test]
@@ -639,7 +683,7 @@ mod tests {
         assert_eq!(ring.video.len(), 1);
     }
 
-    /// Records what would be written, as (video, time relative to the file's start).
+    /// Records what would be written, as (is_video, time relative to the file's start).
     struct FakeMuxer {
         start: i64,
         written: Arc<Mutex<Vec<(bool, i64)>>>,
@@ -648,14 +692,14 @@ mod tests {
     impl Muxer for FakeMuxer {
         type Format = Arc<Mutex<Vec<(bool, i64)>>>;
 
-        fn create(_: &Path, video: &Self::Format, _: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+        fn create(_: &Path, video: &Self::Format, _: &[Self::Format], start: i64) -> Result<Self, String> {
             Ok(Self { start, written: video.clone() })
         }
 
-        fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
+        fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
             let time = packet.time - self.start;
             if time >= 0 {
-                self.written.lock().unwrap().push((video, time));
+                self.written.lock().unwrap().push((matches!(stream, Stream::Video), time));
             }
             Ok(())
         }
@@ -680,13 +724,13 @@ mod tests {
     impl Muxer for Broken {
         type Format = Arc<Mutex<Calls>>;
 
-        fn create(_: &Path, calls: &Self::Format, _: Option<&Self::Format>, _: i64) -> Result<Self, String> {
+        fn create(_: &Path, calls: &Self::Format, _: &[Self::Format], _: i64) -> Result<Self, String> {
             let mut c = calls.lock().unwrap();
             c.creates += 1;
             if c.fail_create { Err("cannot create".into()) } else { Ok(Self(calls.clone())) }
         }
 
-        fn write(&self, _: bool, _: &Packet) -> Result<(), String> {
+        fn write(&self, _: Stream, _: &Packet) -> Result<(), String> {
             if self.0.lock().unwrap().fail_write { Err("disk full".into()) } else { Ok(()) }
         }
 
@@ -705,11 +749,11 @@ mod tests {
         assert!(outputs.failed(), "the app must hear of it while recording");
         // 10 s of packets every 0.1 s with a keyframe every second.
         for n in 1..100 {
-            outputs.audio(vec![packet(n * TICKS_PER_SECOND / 10, true)]);
+            outputs.audio(0, vec![packet(n * TICKS_PER_SECOND / 10, true)]);
             outputs.video(packet(n * TICKS_PER_SECOND / 10, n % 10 == 0), || unreachable!());
         }
         assert_eq!(calls.lock().unwrap().creates, 1, "not tried again at every keyframe");
-        assert!(outputs.pending_audio.len() < 20, "audio is not kept for a file that will not come");
+        assert!(outputs.pending_audio[0].len() < 20, "audio is not kept for a file that will not come");
         assert!(outputs.take_file().unwrap().finish().is_err());
     }
 
@@ -733,7 +777,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Calls { fail_write: true, ..Calls::default() }));
         let mut outputs = Outputs::<Broken>::default();
         outputs.start_file(PathBuf::from("rec.mp4"));
-        outputs.audio(vec![packet(0, true)]);
+        outputs.audio(0, vec![packet(0, true)]);
         outputs.video(packet(0, true), || Ok(calls.clone()));
         // The first video packet is held until the next frame. Only the buffered audio has
         // reached the muxer, and its error must already stop the recording.
@@ -762,14 +806,14 @@ mod tests {
         let mut outputs = Outputs::<FakeMuxer>::default();
         // Running for the replay buffer before the recording is asked for.
         outputs.video(packet(0, true), || Ok(written.clone()));
-        outputs.audio(vec![packet(5, true)]);
+        outputs.audio(0, vec![packet(5, true)]);
         outputs.start_file(PathBuf::from("rec.mp4"));
         assert!(outputs.take_keyframe_request(), "a new recording must ask for a keyframe");
         assert!(!outputs.take_keyframe_request(), "the request is taken once");
-        outputs.audio(vec![packet(15, true)]);
+        outputs.audio(0, vec![packet(15, true)]);
         outputs.video(packet(10, false), || unreachable!());
         outputs.video(packet(20, true), || unreachable!());
-        outputs.audio(vec![packet(25, true)]);
+        outputs.audio(0, vec![packet(25, true)]);
         let file = outputs.take_file().expect("a recording was started");
         assert_eq!(file.finish().unwrap(), PathBuf::from("rec.mp4"));
         // Everything before the keyframe at 20 is discarded (including audio at 5 and 15), and
@@ -792,11 +836,51 @@ mod tests {
         outputs.set_replay(Some(20));
         assert!(outputs.replay().is_err(), "nothing to save yet");
         outputs.video(packet(100, true), || Ok(written.clone()));
-        outputs.audio(vec![packet(90, true), packet(110, true)]);
+        outputs.audio(0, vec![packet(90, true), packet(110, true)]);
         outputs.video(packet(120, false), || unreachable!());
         let replay = outputs.replay().unwrap();
         thread::spawn(move || replay.save(PathBuf::from("replay.mp4")).unwrap()).join().unwrap();
         assert_eq!(*written.lock().unwrap(), vec![(true, 0), (false, 10), (true, 20)]);
+    }
+
+    #[test]
+    fn multi_track_replay_interleaves_all_audio_tracks_by_time() {
+        struct StreamLog(Arc<Mutex<Vec<(Stream, i64)>>>);
+        impl Muxer for StreamLog {
+            type Format = Arc<Mutex<Vec<(Stream, i64)>>>;
+            fn create(_: &Path, video: &Self::Format, _: &[Self::Format], _: i64) -> Result<Self, String> {
+                Ok(Self(video.clone()))
+            }
+            fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
+                if packet.time >= 100 {
+                    self.0.lock().unwrap().push((stream, packet.time - 100));
+                }
+                Ok(())
+            }
+            fn finish(self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Outputs::<StreamLog>::default();
+        outputs.set_replay(Some(20));
+        outputs.set_audio_formats(vec![log.clone(), log.clone()]);
+        outputs.video(packet(100, true), || Ok(log.clone()));
+        outputs.audio(0, vec![packet(105, true), packet(115, true)]);
+        outputs.audio(1, vec![packet(110, true)]);
+        outputs.video(packet(120, false), || unreachable!());
+        outputs.replay().unwrap().save(PathBuf::from("multi.mp4")).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (Stream::Video, 0),
+                (Stream::Audio(0), 5),
+                (Stream::Audio(1), 10),
+                (Stream::Audio(0), 15),
+                (Stream::Video, 20),
+            ]
+        );
     }
 
     /// 30 fps video (a keyframe every 2 s, or when asked for) and audio every 1/30 s, from `from`
@@ -804,7 +888,7 @@ mod tests {
     fn feed(outputs: &mut Outputs<FakeMuxer>, written: &Arc<Mutex<Vec<(bool, i64)>>>, from: i64, to: i64) {
         let step = TICKS_PER_SECOND / 30;
         for n in from * 30..to * 30 {
-            outputs.audio(vec![Packet { duration: step, ..packet(n * step, true) }]);
+            outputs.audio(0, vec![Packet { duration: step, ..packet(n * step, true) }]);
             let key = n % 60 == 0 || outputs.take_keyframe_request();
             outputs.video(Packet { duration: step, ..packet(n * step, key) }, || Ok(written.clone()));
         }
@@ -820,12 +904,12 @@ mod tests {
         outputs.video(Packet { duration: step, ..packet(step, false) }, || unreachable!());
         outputs.set_file_paused(true);
         // Made before the video stopped, and after.
-        outputs.audio(vec![packet(step, true), packet(2 * step, true)]);
+        outputs.audio(0, vec![packet(step, true), packet(2 * step, true)]);
         outputs.set_file_paused(false);
         // Late, from the pause, and then the file goes on.
-        outputs.audio(vec![packet(3 * step, true)]);
+        outputs.audio(0, vec![packet(3 * step, true)]);
         outputs.video(Packet { duration: step, ..packet(10 * step, true) }, || unreachable!());
-        outputs.audio(vec![packet(5 * step, true), packet(10 * step, true)]);
+        outputs.audio(0, vec![packet(5 * step, true), packet(10 * step, true)]);
         let audio: Vec<i64> = written.lock().unwrap().iter().filter(|(v, _)| !*v).map(|(_, t)| *t).collect();
         assert_eq!(audio, [step, 2 * step], "before the pause, and where the file goes on");
     }
@@ -885,7 +969,7 @@ mod tests {
         let ring = outputs.replay.as_ref().unwrap();
         // Snapshot runs under the encoder lock, so it must avoid copying encoded payloads.
         assert_eq!(replay.video[0].data.as_ptr(), ring.video[0].data.as_ptr());
-        assert_eq!(replay.audio[0].data.as_ptr(), ring.audio[0].data.as_ptr());
+        assert_eq!(replay.audio[0][0].data.as_ptr(), ring.audio[0][0].data.as_ptr());
     }
 
     #[test]

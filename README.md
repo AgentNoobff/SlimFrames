@@ -76,11 +76,11 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 ## Features
 
 - **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, and global hotkeys
-- **GPU-resident video pipeline** captures screens and fullscreen games via DXGI Desktop Duplication (falling back to Windows Graphics Capture for individual windows), converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264 through Media Foundation (Intel QuickSync, NVIDIA NVENC, AMD AMF, or software fallback)
+- **GPU-resident video pipeline** captures screens and fullscreen games via DXGI Desktop Duplication (falling back to Windows Graphics Capture for individual windows), converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through Media Foundation (Intel QuickSync, NVIDIA NVENC, AMD AMF, or H.264 software fallback)
 - **Instant replay and on-demand recording** keeps a rolling 30-second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
 - **Game-first priority mode** keeps normal CPU and WDDM GPU scheduling priority by default (`game_priority`) so recording does not starve foreground games
-- **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing and a built-in limiter
-- **Crash-safe MP4 recordings** writes fragmented MP4 during capture and converts to standard seekable MP4 on finish, automatically repairing unfinished files on next launch
+- **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, separate MP4 audio tracks, and a built-in limiter
+- **Crash-safe H.264 recordings** writes fragmented MP4 during H.264 capture and converts to standard seekable MP4 on finish, automatically repairing unfinished files on next launch (HEVC and AV1 write standard MP4 directly)
 - **Capture-excluded feedback** shows a native GDI status pill marked `WDA_EXCLUDEFROMCAPTURE` so notifications never appear in your clips
 - **Portable mode** activates automatically whenever a `settings.json` file exists next to `slimframes.exe`
 
@@ -104,7 +104,8 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `fps` | `60` | Target frame rate (`1` to `240`) |
 | `resolution` | `"P1080"` | Output height (`"Native"`, `"P1440"`, `"P1080"`, or `"P720"`) |
 | `keyframe_interval` | `2` | Seconds between keyframes (`1` or `2`) |
-| `quality` | `"Medium"` | Bitrate preset (`"Low"`, `"Medium"`, or `"High"`) |
+| `codec` | `"H264"` | Video encoder (`"H264"`, `"HEVC"`, or `"AV1"`, hardware required for HEVC and AV1) |
+| `quality` | `"Medium"` | Preset (`"Low"`, `"Medium"`, `"High"`), custom bitrate (`{"bitrate_kbps": 15000}`), or constant quality (`{"cqp": 22}`) |
 | `stretch_16_9` | `false` | Stretch narrower sources to fill a 16:9 canvas |
 | `cursor` | `true` | Draw the mouse cursor in captures |
 | `cfr` | `false` | Emit keepalive frames at constant cadence instead of VFR |
@@ -115,11 +116,22 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `mic` | `false` | Capture microphone audio |
 | `mic_volume` | `1.0` | Microphone gain (`0.0` to `2.0`) |
 | `mic_device` | `null` | Specific capture device ID, or `null` for Windows default |
+| `audio_tracks` | `"mixed"` | MP4 audio layout (`"mixed"`, `"separate"`, or `"mixed_and_separate"`) |
 | `source` | `{"type": "primary_monitor"}` | Capture target (`primary_monitor`, `monitor` with `index`, or `window` with `title_contains`) |
 | `region` | `null` | Optional crop rectangle (`{"x", "y", "width", "height"}`) |
 | `flash_hud` | `true` | Show the capture-excluded status pill |
 | `toast_notifications` | `false` | Show Windows toast notifications on save |
 | `hotkeys` | `Alt+H`, `Ctrl+Alt+R`, `Ctrl+Alt+P` | Global shortcuts for `save_replay`, `record`, `pause`, and `replay` |
+
+## Codec Guide
+
+Choose the codec from the tray **Codec** submenu or in `settings.json`. Options without a hardware encoder on your GPU stay disabled and fall back to H.264 if configured manually.
+
+| Codec | Best For | Pros | Cons |
+| --- | --- | --- | --- |
+| **H.264 (AVC)** | Sharing clips (Discord, browsers, phones), long crash-safe recordings, older PCs | Plays everywhere natively with zero extensions, fastest editor timeline scrubbing, supports crash-safe fragmented MP4 recovery, always has a Windows software fallback | Largest files for a given visual quality, softer text and more blocking at lower bitrates or 1440p/4K, highest replay-buffer RAM usage |
+| **HEVC (H.265)** | 1440p/4K or high-FPS local recording on GPUs from the last ~10 years (Intel 6th gen+, GTX 950+, RX 400+) | ~25 to 40% smaller files than H.264 at equal visual quality, sharper text and foliage, lowers replay-buffer RAM, available on most integrated GPUs | Built-in Windows players may require the Microsoft Store HEVC Video Extension (VLC/mpv/editors work out of the box), Discord and some browsers may fail to embed, writes standard MP4 without crash recovery, hardware encoder required |
+| **AV1** | Archival, YouTube uploads, minimum file size and replay RAM on modern GPUs (RTX 40+, RX 7000+, Intel Arc / Core Ultra) | Best compression (~30 to 50% smaller than H.264, ~15 to 25% smaller than HEVC), royalty-free standard with YouTube and modern browser support, lowest replay-buffer RAM | Requires recent GPU hardware for real-time encoding (no software fallback), heavier decoding on older devices and editors, writes standard MP4 without crash recovery |
 
 ## FAQ
 
@@ -146,7 +158,7 @@ cargo build --release --locked
 
 The release executable is written to `target\release\slimframes.exe`.
 
-To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `window=TEXT`).
+To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `mic`, `separate`, `both`, `noaudio`, `window=TEXT`).
 
 ```powershell
 .\slimframes.exe --selftest 4 .\selftest.mp4 replay

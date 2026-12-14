@@ -1,4 +1,4 @@
-//! Media Foundation video processor, H.264/AAC encoders, and MP4 sink writer.
+//! Media Foundation video processor, H.264/HEVC/AV1/AAC encoders, and MP4 sink writer.
 //! Encoded samples travel as `Packet`s so the same stream feeds both file output and the replay buffer.
 
 use std::cell::Cell;
@@ -20,33 +20,39 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MFAudioFormat_AAC,
-    MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NO_EVENTS_AVAILABLE,
-    MF_EVENT_FLAG_NO_WAIT, MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup, MFTEnum2,
-    MFTEnumEx,
-    MFTranscodeContainerType_FMPEG4, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoEncodeFrameTypeQP, CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFSampleExtension_CleanPoint, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_AUDIO_ENCODER,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
+    MFTranscodeContainerType_FMPEG4, MFTranscodeContainerType_MPEG4, MFVideoFormat_AV1, MFVideoFormat_H264,
+    MFVideoFormat_H265, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VariantToUInt64};
 use windows::core::{GUID, HSTRING, Interface, Result};
 
-use crate::media::{Packet, TICKS_PER_SECOND};
+use crate::config::{RateControl, VideoCodec};
+use crate::media::{Packet, Stream, TICKS_PER_SECOND};
 
 pub const AUDIO_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u32 = 2;
@@ -338,7 +344,30 @@ fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<ID3D11Textu
     Ok(texture.expect("CreateTexture2D returned no texture"))
 }
 
-// ------------------------------------------------------------------ H.264
+// ------------------------------------------------------------------ Video Encoders
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodecSupport {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+}
+
+impl Default for CodecSupport {
+    fn default() -> Self {
+        Self { h264: true, hevc: false, av1: false }
+    }
+}
+
+impl CodecSupport {
+    pub fn supports(self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 => self.h264,
+            VideoCodec::HEVC => self.hevc,
+            VideoCodec::AV1 => self.av1,
+        }
+    }
+}
 
 /// What the video encoder asks for next.
 #[derive(Clone, Copy)]
@@ -349,8 +378,8 @@ pub enum VideoEvent {
     Other,
 }
 
-/// H.264 encoder backed by a hardware MFT on the capture GPU, or the Windows software MFT.
-pub struct H264 {
+/// Video encoder backed by a hardware MFT on the capture GPU (with Windows software fallback for H.264).
+pub struct VideoEncoder {
     mft: IMFTransform,
     /// `None` for the software encoder, which is driven by `next` instead.
     events: Option<IMFMediaEventGenerator>,
@@ -374,19 +403,29 @@ impl Drop for Activated {
     }
 }
 
-impl H264 {
-    pub fn new(device: &ID3D11Device, size: (u32, u32), fps: u32, bitrate: u32, gop_seconds: u32) -> std::result::Result<Self, String> {
-        let hardware = unsafe { hardware_encoders(device) }.unwrap_or_default();
-        let software = unsafe { software_encoders() }.map_err(|e| e.to_string())?;
-        let mut last_error = "no H.264 encoder".to_owned();
+impl VideoEncoder {
+    pub fn new(
+        device: &ID3D11Device,
+        codec: VideoCodec,
+        size: (u32, u32),
+        fps: u32,
+        rate_control: RateControl,
+        gop_seconds: u32,
+    ) -> std::result::Result<Self, String> {
+        let hardware = unsafe { hardware_encoders(device, codec) }.unwrap_or_default();
+        let software = if codec == VideoCodec::H264 {
+            unsafe { software_encoders_h264() }.map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        let mut last_error = format!("no {} encoder available", codec.label());
         let candidates = hardware.into_iter().map(|a| (a, true)).chain(software.into_iter().map(|a| (a, false)));
         for (activate, hardware) in candidates {
-            match unsafe { Self::open(device, &activate, hardware, size, fps, bitrate, gop_seconds) } {
+            match unsafe { Self::open(device, &activate, hardware, codec, size, fps, rate_control, gop_seconds) } {
                 Ok(encoder) => return Ok(encoder),
                 Err(e) => {
-                    // Invalidate cached encoder list in case a driver update changed availability.
                     if hardware {
-                        *LISTED.lock().unwrap() = None;
+                        invalidate_codec_cache(codec);
                     }
                     last_error = e.to_string();
                 }
@@ -399,13 +438,15 @@ impl H264 {
         device: &ID3D11Device,
         activate: &IMFActivate,
         hardware: bool,
+        video_codec: VideoCodec,
         size: (u32, u32),
         fps: u32,
-        bitrate: u32,
+        rate_control: RateControl,
         gop_seconds: u32,
     ) -> Result<Self> {
         unsafe {
-            let name = string_attribute(activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "H.264 (software)".to_owned());
+            let name = string_attribute(activate, &MFT_FRIENDLY_NAME_Attribute)
+                .unwrap_or_else(|| format!("{} (software)", video_codec.label()));
             let mft: IMFTransform = activate.ActivateObject()?;
             // Shuts it down also if setting it up fails below.
             let activated = Activated(activate.clone());
@@ -426,8 +467,7 @@ impl H264 {
             let codec = mft.cast::<ICodecAPI>().ok();
             if let Some(codec) = &codec {
                 let set = |key: &GUID, value: u32| codec.SetValue(key, &VARIANT::from(value));
-                let _ = set(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
-                let _ = set(&CODECAPI_AVEncCommonMeanBitRate, bitrate);
+                configure_rate_control(codec, video_codec, rate_control);
                 // Keyframe every 1-2 s so replays and new recordings start promptly.
                 let _ = set(&CODECAPI_AVEncMPVGOPSize, fps * gop_seconds.clamp(1, 2));
                 // Disable B-frames and look-ahead reordering while allowing asynchronous pipelining
@@ -437,21 +477,11 @@ impl H264 {
                 let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(false));
             }
 
-            let output = MFCreateMediaType()?;
-            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            output.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.0, size.1))?;
-            output.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
-            output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
-            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            // Signalled in the stream, so players do not have to guess the colours.
-            output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-            output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-            output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            mft.SetOutputType(0, &output, 0)?;
+            let nominal_bitrate = match rate_control {
+                RateControl::Vbr { bitrate_bps } => bitrate_bps,
+                RateControl::Cqp { nominal_bitrate_bps, .. } => nominal_bitrate_bps,
+            };
+            set_output_type(&mft, video_codec, size, fps, nominal_bitrate)?;
 
             let mut input = None;
             for i in 0.. {
@@ -467,6 +497,11 @@ impl H264 {
             input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             mft.SetInputType(0, &input, 0)?;
+
+            // Several hardware MFTs reset dynamic QP properties during type negotiation.
+            if let (Some(codec), RateControl::Cqp { qp, .. }) = (&codec, rate_control) {
+                apply_cqp_values(codec, video_codec, qp);
+            }
 
             let provides_samples = mft.GetOutputStreamInfo(0)?.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -568,12 +603,113 @@ fn decode_event(event: &windows::Win32::Media::MediaFoundation::IMFMediaEvent) -
     })
 }
 
-/// Cached hardware H.264 encoders for an adapter with Media Foundation kept alive.
-/// Enumerating encoders takes ~0.5-1 s on first load, so `list_hardware_encoders_early`
-/// warms this up in the background before the first recording starts.
+unsafe fn set_output_type(
+    mft: &IMFTransform,
+    codec: VideoCodec,
+    size: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+) -> Result<()> {
+    let make = |profile: Option<u32>| -> Result<IMFMediaType> {
+        unsafe {
+            let subtype = match codec {
+                VideoCodec::H264 => MFVideoFormat_H264,
+                VideoCodec::HEVC => MFVideoFormat_HEVC,
+                VideoCodec::AV1 => MFVideoFormat_AV1,
+            };
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            output.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.0, size.1))?;
+            output.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+            output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            if let Some(profile) = profile {
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            }
+            // Signalled in the stream, so players do not have to guess the colours.
+            output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            Ok(output)
+        }
+    };
+    let profile = match codec {
+        VideoCodec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
+        VideoCodec::HEVC => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+        VideoCodec::AV1 => Some(eAVEncAV1VProfile_Main_420_8.0 as u32),
+    };
+    let first = make(profile)?;
+    match unsafe { mft.SetOutputType(0, &first, 0) } {
+        Ok(()) => Ok(()),
+        Err(_) if codec != VideoCodec::H264 => {
+            let fallback = make(None)?;
+            unsafe { mft.SetOutputType(0, &fallback, 0) }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+unsafe fn configure_rate_control(codec: &ICodecAPI, video_codec: VideoCodec, rate_control: RateControl) {
+    unsafe {
+        match rate_control {
+            RateControl::Vbr { bitrate_bps } => {
+                let _ = codec.SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                );
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
+            }
+            RateControl::Cqp { qp, .. } => {
+                let _ = codec.SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
+                );
+                let quality = ((51 - qp.clamp(1, 51)) * 100 / 50).clamp(1, 100);
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
+                apply_cqp_values(codec, video_codec, qp);
+            }
+        }
+    }
+}
+
+unsafe fn apply_cqp_values(codec: &ICodecAPI, video_codec: VideoCodec, qp: u32) {
+    let default_max = if video_codec == VideoCodec::AV1 { 255 } else { 51 };
+    let (min_qp, max_qp) = unsafe { qp_bounds(codec, default_max) };
+    let scaled = scale_qp(qp, min_qp, max_qp);
+    let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(scaled)) };
+    let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoEncodeFrameTypeQP, &VARIANT::from(pack_frame_type_qp(scaled))) };
+}
+
+unsafe fn qp_bounds(codec: &ICodecAPI, default_max: u64) -> (u64, u64) {
+    let (mut vmin, mut vmax, mut vstep) = (VARIANT::default(), VARIANT::default(), VARIANT::default());
+    if unsafe { codec.GetParameterRange(&CODECAPI_AVEncVideoEncodeQP, &mut vmin, &mut vmax, &mut vstep) }.is_err() {
+        return (0, default_max);
+    }
+    let min_raw = unsafe { VariantToUInt64(&vmin) }.unwrap_or(0) & 0xFFFF;
+    let max_raw = unsafe { VariantToUInt64(&vmax) }.unwrap_or(default_max) & 0xFFFF;
+    if max_raw > min_raw { (min_raw, max_raw) } else { (0, default_max) }
+}
+
+fn scale_qp(qp: u32, min_qp: u64, max_qp: u64) -> u64 {
+    let qp = u64::from(qp.clamp(1, 51));
+    let mapped = min_qp + (qp - 1) * (max_qp - min_qp) / 50;
+    mapped.clamp(min_qp, max_qp)
+}
+
+/// Packs I, P, and B frame QPs into the lower 48 bits while keeping bits 48..63 reserved as zero.
+fn pack_frame_type_qp(qp: u64) -> u64 {
+    let q = qp & 0xFFFF;
+    q | (q << 16) | (q << 32)
+}
+
+/// Cached hardware encoders for an adapter with Media Foundation kept alive.
 struct Listed {
     adapter: LUID,
-    encoders: Vec<IMFActivate>,
+    encoders: [Vec<IMFActivate>; 3],
+    failed: [bool; 3],
     _media: Media,
 }
 
@@ -582,50 +718,135 @@ unsafe impl Send for Listed {}
 
 static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
 
-/// Encoders of the GPU the device (and so every frame) lives on.
-unsafe fn hardware_encoders(device: &ID3D11Device) -> Result<Vec<IMFActivate>> {
-    let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? }.AdapterLuid;
-    hardware_encoders_of(adapter)
+fn codec_index(codec: VideoCodec) -> usize {
+    match codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::HEVC => 1,
+        VideoCodec::AV1 => 2,
+    }
 }
 
-fn hardware_encoders_of(adapter: LUID) -> Result<Vec<IMFActivate>> {
-    // Serialize enumeration so a concurrent recording waits for the warmup result.
+fn invalidate_codec_cache(codec: VideoCodec) {
+    if let Some(listed) = LISTED.lock().unwrap().as_mut() {
+        listed.encoders[codec_index(codec)].clear();
+        listed.failed[codec_index(codec)] = true;
+    }
+}
+
+pub fn mark_codec_unsupported(codec: VideoCodec) {
+    if codec == VideoCodec::H264 {
+        return;
+    }
+    if let Some(listed) = LISTED.lock().unwrap().as_mut() {
+        listed.failed[codec_index(codec)] = true;
+    }
+}
+
+pub fn codec_support() -> CodecSupport {
+    let listed = LISTED.lock().unwrap();
+    let Some(listed) = listed.as_ref() else {
+        return CodecSupport::default();
+    };
+    CodecSupport {
+        h264: true,
+        hevc: !listed.failed[1] && !listed.encoders[1].is_empty(),
+        av1: !listed.failed[2] && !listed.encoders[2].is_empty(),
+    }
+}
+
+/// Encoders of the GPU the device (and so every frame) lives on.
+unsafe fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> Result<Vec<IMFActivate>> {
+    let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? }.AdapterLuid;
+    hardware_encoders_of(adapter, codec)
+}
+
+fn hardware_encoders_of(adapter: LUID, codec: VideoCodec) -> Result<Vec<IMFActivate>> {
     let mut listed = LISTED.lock().unwrap();
-    if let Some(listed) = listed.as_ref().filter(|l| l.adapter == adapter) {
-        return Ok(listed.encoders.clone());
+    if let Some(cached) = listed.as_ref().filter(|l| l.adapter == adapter) {
+        return Ok(cached.encoders[codec_index(codec)].clone());
     }
     let media = Media::start()?;
-    let encoders = unsafe {
+    let h264 = unsafe { enum_hardware(adapter, &[MFVideoFormat_H264]) }.unwrap_or_default();
+    let hevc = unsafe { enum_hardware(adapter, &[MFVideoFormat_H265, MFVideoFormat_HEVC]) }.unwrap_or_default();
+    let av1 = unsafe { enum_hardware(adapter, &[MFVideoFormat_AV1]) }.unwrap_or_default();
+    let idx = codec_index(codec);
+    let encoders = [h264, hevc, av1];
+    let result = encoders[idx].clone();
+    *listed = Some(Listed { adapter, encoders, failed: [false; 3], _media: media });
+    Ok(result)
+}
+
+unsafe fn enum_hardware(adapter: LUID, subtypes: &[GUID]) -> Result<Vec<IMFActivate>> {
+    unsafe {
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 1)?;
         let attributes = attributes.expect("MFCreateAttributes returned nothing");
         let luid = std::slice::from_raw_parts((&raw const adapter).cast::<u8>(), size_of_val(&adapter));
         attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, luid)?;
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
-        let mut array = std::ptr::null_mut();
-        let mut count = 0;
-        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-        MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &attributes, &mut array, &mut count)?;
-        take_activates(array, count)
-    };
-    *listed = Some(Listed { adapter, encoders: encoders.clone(), _media: media });
-    Ok(encoders)
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for subtype in subtypes {
+            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *subtype };
+            let mut array = std::ptr::null_mut();
+            let mut count = 0;
+            let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+            if MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &attributes, &mut array, &mut count).is_ok() {
+                for act in take_activates(array, count) {
+                    let name = string_attribute(&act, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                        out.push(act);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
-/// Lists the hardware encoders of Windows' default graphics card, the one the screen is on unless
-/// a laptop has two, in the background, so that the first recording starts at once.
-pub fn list_hardware_encoders_early() {
-    let _ = std::thread::Builder::new().name("list-encoders".into()).spawn(|| unsafe {
-        // The list outlives this thread.
+/// Lists the hardware encoders for the target adapter (or default display GPU) in the background,
+/// then wakes the daemon once codec support is known.
+pub fn probe_encoders_early(monitor_handle: Option<isize>, on_ready: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("list-encoders".into()).spawn(move || {
         super::sys::init_com();
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };
-        let Ok(desc) = factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()) else { return };
-        let _ = hardware_encoders_of(desc.AdapterLuid);
+        let luid = monitor_handle
+            .and_then(|m| unsafe { adapter_luid_for_monitor(m) })
+            .or_else(|| unsafe { default_adapter_luid() });
+        if let Some(luid) = luid {
+            let _ = hardware_encoders_of(luid, VideoCodec::H264);
+        }
+        on_ready();
     });
 }
 
-unsafe fn software_encoders() -> Result<Vec<IMFActivate>> {
+unsafe fn default_adapter_luid() -> Option<LUID> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let desc = factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?;
+        Some(desc.AdapterLuid)
+    }
+}
+
+unsafe fn adapter_luid_for_monitor(monitor: isize) -> Option<LUID> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else { break };
+                if let Ok(desc) = output.GetDesc()
+                    && desc.Monitor.0 as isize == monitor
+                {
+                    return adapter.GetDesc1().ok().map(|d| d.AdapterLuid);
+                }
+            }
+        }
+        None
+    }
+}
+
+unsafe fn software_encoders_h264() -> Result<Vec<IMFActivate>> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
@@ -810,28 +1031,43 @@ impl Aac {
 // ------------------------------------------------------------------ MP4
 
 /// Writes already encoded packets into an MP4 file. Times are shifted so the file starts at
-/// `start` (a video keyframe). The file is fragmented while it is written, so it plays up to its
-/// last fragment (about 0.3 s) if the process dies, and becomes a regular MP4 when finished.
+/// `start` (a video keyframe). H.264 recordings start fragmented for crash safety and convert to
+/// regular MP4 on finish, while HEVC and AV1 write standard MP4 directly.
 pub struct Mp4 {
     writer: IMFSinkWriter,
     path: std::path::PathBuf,
-    audio: bool,
+    video_stream: u32,
+    audio_streams: Vec<u32>,
+    fragmented: bool,
     start: i64,
     _media: Media,
 }
 
 impl Mp4 {
-    pub fn create(path: &Path, video: &IMFMediaType, audio: Option<&IMFMediaType>, start: i64) -> Result<Self> {
-        Self::open(path, video, audio, start, &MFTranscodeContainerType_FMPEG4)
+    pub fn create(path: &Path, video: &IMFMediaType, audio: &[IMFMediaType], start: i64) -> Result<Self> {
+        let is_h264 = unsafe { video.GetGUID(&MF_MT_SUBTYPE) }.is_ok_and(|g| g == MFVideoFormat_H264);
+        if is_h264 {
+            if let Ok(mp4) = Self::open(path, video, audio, start, &MFTranscodeContainerType_FMPEG4, true) {
+                return Ok(mp4);
+            }
+        }
+        Self::open(path, video, audio, start, &MFTranscodeContainerType_MPEG4, false)
     }
 
     /// Creates a non-fragmented MP4 directly for complete in-RAM replay clips, skipping
     /// `mp4::defragment` and `sync_data()`.
-    pub fn create_replay(path: &Path, video: &IMFMediaType, audio: Option<&IMFMediaType>, start: i64) -> Result<Self> {
-        Self::open(path, video, audio, start, &MFTranscodeContainerType_MPEG4)
+    pub fn create_replay(path: &Path, video: &IMFMediaType, audio: &[IMFMediaType], start: i64) -> Result<Self> {
+        Self::open(path, video, audio, start, &MFTranscodeContainerType_MPEG4, false)
     }
 
-    fn open(path: &Path, video: &IMFMediaType, audio: Option<&IMFMediaType>, start: i64, container: &GUID) -> Result<Self> {
+    fn open(
+        path: &Path,
+        video: &IMFMediaType,
+        audio: &[IMFMediaType],
+        start: i64,
+        container: &GUID,
+        fragmented: bool,
+    ) -> Result<Self> {
         let media = Media::start()?;
         unsafe {
             let mut attributes = None;
@@ -845,21 +1081,30 @@ impl Mp4 {
             // Input and output media types match because the sink writer only muxes encoded packets.
             let video_stream = writer.AddStream(video)?;
             writer.SetInputMediaType(video_stream, video, None)?;
-            if let Some(audio) = audio {
-                let audio_stream = writer.AddStream(audio)?;
-                writer.SetInputMediaType(audio_stream, audio, None)?;
+            let mut audio_streams = Vec::with_capacity(audio.len());
+            for fmt in audio {
+                let s = writer.AddStream(fmt)?;
+                writer.SetInputMediaType(s, fmt, None)?;
+                audio_streams.push(s);
             }
             writer.BeginWriting()?;
-            Ok(Self { writer, path, audio: audio.is_some(), start, _media: media })
+            Ok(Self { writer, path, video_stream, audio_streams, fragmented, start, _media: media })
         }
     }
 
     /// Writes a packet, skipping audio from before the file's start time.
-    pub fn write(&self, video: bool, packet: &Packet) -> Result<()> {
+    pub fn write(&self, stream: Stream, packet: &Packet) -> Result<()> {
         let time = packet.time - self.start;
-        if time < 0 || (!video && !self.audio) {
+        if time < 0 {
             return Ok(());
         }
+        let stream_index = match stream {
+            Stream::Video => self.video_stream,
+            Stream::Audio(i) => match self.audio_streams.get(i) {
+                Some(&s) => s,
+                None => return Ok(()),
+            },
+        };
         unsafe {
             let length = u32::try_from(packet.data.len()).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
             let buffer = MFCreateMemoryBuffer(length)?;
@@ -875,12 +1120,15 @@ impl Mp4 {
             if packet.key {
                 sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
             }
-            self.writer.WriteSample(if video { 0 } else { 1 }, &sample)
+            self.writer.WriteSample(stream_index, &sample)
         }
     }
 
     pub fn finish(self) -> Result<()> {
         unsafe { self.writer.Finalize() }?;
+        if !self.fragmented {
+            return Ok(());
+        }
         // The writer lets the file go before it is opened again to be converted. If converting
         // fails the file stays fragmented, which still plays.
         let path = self.path.clone();
@@ -941,21 +1189,32 @@ mod tests {
     }
 
     /// Encodes `frames` frames of the canvas, drains the encoder, and returns the packets.
-    fn encode(h264: &H264, converter: &Converter, frames: i64, fps: i64) -> Vec<Packet> {
+    fn encode(encoder: &VideoEncoder, converter: &Converter, frames: i64, fps: i64) -> Vec<Packet> {
         let (mut sent, mut packets) = (0, Vec::new());
         loop {
-            match h264.next_event().unwrap() {
+            match encoder.next_event().unwrap() {
                 VideoEvent::NeedInput if sent < frames => {
                     converter.convert(0).unwrap();
-                    h264.push(converter.texture(0), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
+                    encoder.push(converter.texture(0), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
                     sent += 1;
                 }
-                VideoEvent::NeedInput => h264.drain().unwrap(),
-                VideoEvent::HaveOutput => packets.extend(h264.pull().unwrap()),
+                VideoEvent::NeedInput => encoder.drain().unwrap(),
+                VideoEvent::HaveOutput => packets.extend(encoder.pull().unwrap()),
                 VideoEvent::Drained => return packets,
                 VideoEvent::Other => {}
             }
         }
+    }
+
+    #[test]
+    fn qp_scaling_and_packing_stay_within_bounds() {
+        assert_eq!(scale_qp(1, 0, 51), 0);
+        assert_eq!(scale_qp(51, 0, 51), 51);
+        assert_eq!(scale_qp(26, 0, 51), 25);
+        assert_eq!(scale_qp(1, 0, 255), 0);
+        assert_eq!(scale_qp(51, 0, 255), 255);
+        assert_eq!(pack_frame_type_qp(22), 22 | (22 << 16) | (22 << 32));
+        assert_eq!(pack_frame_type_qp(22) >> 48, 0);
     }
 
     /// Verifies that the software H.264 fallback encodes when hardware encoders are unavailable.
@@ -967,8 +1226,9 @@ mod tests {
         unsafe {
             let media = Media::start().unwrap();
             let Some((device, converter)) = gpu(SIZE) else { return };
-            let activate = software_encoders().unwrap().into_iter().next().expect("no software H.264 encoder");
-            let h264 = H264::open(&device, &activate, false, SIZE, 30, 1_000_000, 2).unwrap();
+            let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
+            let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
+            let h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
             let packets = encode(&h264, &converter, FRAMES, 30);
             assert_eq!(packets.len(), FRAMES as usize);
             assert!(packets[0].key);
@@ -984,20 +1244,20 @@ mod tests {
             let offset = 5 * TICKS_PER_SECOND;
 
             let replay_path = std::env::temp_dir().join(format!("slimframes-mpeg4-{}.mp4", std::process::id()));
-            let mp4 = Mp4::create_replay(&replay_path, &out_type, Some(&aac_type), offset).unwrap();
+            let mp4 = Mp4::create_replay(&replay_path, &out_type, &[aac_type], offset).unwrap();
             let mut vpackets: Vec<_> = packets.into_iter().enumerate().map(|(i, mut p)| {
                 p.time += offset;
                 if i == 2 { p.duration *= 3; }
-                (true, p)
+                (Stream::Video, p)
             }).collect();
             for i in 3..vpackets.len() {
                 vpackets[i].1.time += 2 * TICKS_PER_SECOND / 30;
             }
-            let mut all: Vec<(bool, Packet)> = vpackets;
-            all.extend(apackets.into_iter().map(|mut p| { p.time += offset; (false, p) }));
+            let mut all: Vec<(Stream, Packet)> = vpackets;
+            all.extend(apackets.into_iter().map(|mut p| { p.time += offset; (Stream::Audio(0), p) }));
             all.sort_by_key(|(_, p)| p.time);
-            for (is_video, p) in all {
-                mp4.write(is_video, &p).unwrap();
+            for (stream, p) in all {
+                mp4.write(stream, &p).unwrap();
             }
             mp4.finish_replay().unwrap();
             let bytes = std::fs::read(&replay_path).unwrap();
@@ -1017,6 +1277,63 @@ mod tests {
             }
 
             drop((h264, converter, media));
+        }
+    }
+
+    /// Verifies that Media Foundation SinkWriter accepts 3 AAC audio tracks in both FMPEG4 and MPEG4.
+    #[test]
+    fn sink_writer_accepts_three_audio_tracks() {
+        const SIZE: (u32, u32) = (320, 180);
+        unsafe {
+            let _media = Media::start().unwrap();
+            let Some((device, converter)) = gpu(SIZE) else { return };
+            let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
+            let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
+            let h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
+            let packets = encode(&h264, &converter, 5, 30);
+            let out_type = h264.output_type().unwrap();
+            let mut aacs = [Aac::new().unwrap(), Aac::new().unwrap(), Aac::new().unwrap()];
+            let audio_types = [
+                aacs[0].output_type().unwrap(),
+                aacs[1].output_type().unwrap(),
+                aacs[2].output_type().unwrap(),
+            ];
+            let silence = vec![0u8; 48_000 / 10 * 4];
+            let apackets: Vec<Vec<Packet>> = aacs
+                .iter_mut()
+                .map(|a| {
+                    let mut p = a.encode(&silence).unwrap();
+                    p.extend(a.drain().unwrap());
+                    p
+                })
+                .collect();
+
+            for fragmented in [true, false] {
+                let path = std::env::temp_dir().join(format!("slimframes-3audio-{fragmented}-{}.mp4", std::process::id()));
+                let mp4 = if fragmented {
+                    Mp4::create(&path, &out_type, &audio_types, 0).unwrap()
+                } else {
+                    Mp4::create_replay(&path, &out_type, &audio_types, 0).unwrap()
+                };
+                for p in &packets {
+                    mp4.write(Stream::Video, p).unwrap();
+                }
+                for (t, list) in apackets.iter().enumerate() {
+                    for p in list {
+                        mp4.write(Stream::Audio(t), p).unwrap();
+                    }
+                }
+                if fragmented {
+                    mp4.finish().unwrap();
+                } else {
+                    mp4.finish_replay().unwrap();
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let _ = std::fs::remove_file(&path);
+                let last_moov = bytes.windows(4).rposition(|w| w == b"moov").expect("missing moov");
+                let audio_entries = bytes[last_moov..].windows(4).filter(|w| *w == b"mp4a").count();
+                assert_eq!(audio_entries, 3, "fragmented={fragmented} expected 3 mp4a tracks in moov, got {audio_entries}");
+            }
         }
     }
 
@@ -1048,11 +1365,12 @@ mod tests {
             let mut used = Vec::new();
             for _ in 0..5 {
                 let (device, converter) = gpu(SIZE).unwrap();
-                let Some(activate) = hardware_encoders(&device).unwrap_or_default().into_iter().next() else {
+                let Some(activate) = hardware_encoders(&device, VideoCodec::H264).unwrap_or_default().into_iter().next() else {
                     eprintln!("skipped, no hardware H.264 encoder");
                     return;
                 };
-                let h264 = H264::open(&device, &activate, true, SIZE, 60, 12_000_000, 2).unwrap();
+                let rc = RateControl::Vbr { bitrate_bps: 12_000_000 };
+                let h264 = VideoEncoder::open(&device, &activate, true, VideoCodec::H264, SIZE, 60, rc, 2).unwrap();
                 let aac = Aac::new().unwrap();
                 assert_eq!(encode(&h264, &converter, 30, 60).len(), 30);
                 drop((h264, aac, converter, activate, device));

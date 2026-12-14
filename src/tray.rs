@@ -1,7 +1,13 @@
 //! System tray icon showing recording/replay state and daemon actions.
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::config::{AudioTracks, Quality, VideoCodec};
+use crate::platform::encoder::CodecSupport;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayCommand {
@@ -9,21 +15,41 @@ pub enum TrayCommand {
     ToggleRecording,
     TogglePause,
     ToggleReplay,
+    SetCodec(VideoCodec),
+    SetQuality(Quality),
+    ToggleSystemAudio,
+    ToggleMic,
+    SetAudioTracks(AudioTracks),
     OpenFolder,
     OpenConfig,
     ReloadConfig,
     Exit,
 }
 
-const ITEMS: [(&str, TrayCommand); 8] = [
-    ("save_replay", TrayCommand::SaveReplay),
-    ("record", TrayCommand::ToggleRecording),
-    ("pause", TrayCommand::TogglePause),
-    ("replay", TrayCommand::ToggleReplay),
-    ("open_folder", TrayCommand::OpenFolder),
-    ("open_config", TrayCommand::OpenConfig),
-    ("reload_config", TrayCommand::ReloadConfig),
-    ("exit", TrayCommand::Exit),
+const ITEMS: [(&str, TrayCommand, bool); 23] = [
+    ("save_replay", TrayCommand::SaveReplay, false),
+    ("record", TrayCommand::ToggleRecording, false),
+    ("pause", TrayCommand::TogglePause, false),
+    ("replay", TrayCommand::ToggleReplay, false),
+    ("codec_h264", TrayCommand::SetCodec(VideoCodec::H264), true),
+    ("codec_hevc", TrayCommand::SetCodec(VideoCodec::HEVC), true),
+    ("codec_av1", TrayCommand::SetCodec(VideoCodec::AV1), true),
+    ("quality_low", TrayCommand::SetQuality(Quality::Low), true),
+    ("quality_medium", TrayCommand::SetQuality(Quality::Medium), true),
+    ("quality_high", TrayCommand::SetQuality(Quality::High), true),
+    ("quality_cqp_18", TrayCommand::SetQuality(Quality::Cqp(18)), true),
+    ("quality_cqp_23", TrayCommand::SetQuality(Quality::Cqp(23)), true),
+    ("quality_cqp_28", TrayCommand::SetQuality(Quality::Cqp(28)), true),
+    ("quality_edit", TrayCommand::OpenConfig, false),
+    ("audio_system", TrayCommand::ToggleSystemAudio, true),
+    ("audio_mic", TrayCommand::ToggleMic, true),
+    ("audio_mixed", TrayCommand::SetAudioTracks(AudioTracks::Mixed), true),
+    ("audio_separate", TrayCommand::SetAudioTracks(AudioTracks::Separate), true),
+    ("audio_both", TrayCommand::SetAudioTracks(AudioTracks::MixedAndSeparate), true),
+    ("open_folder", TrayCommand::OpenFolder, false),
+    ("open_config", TrayCommand::OpenConfig, false),
+    ("reload_config", TrayCommand::ReloadConfig, false),
+    ("exit", TrayCommand::Exit, false),
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -35,6 +61,12 @@ pub struct TrayState {
     pub save_hotkey: Option<String>,
     pub record_hotkey: Option<String>,
     pub pause_hotkey: Option<String>,
+    pub codec: VideoCodec,
+    pub codec_support: CodecSupport,
+    pub quality: Quality,
+    pub system_audio: bool,
+    pub mic: bool,
+    pub audio_tracks: AudioTracks,
 }
 
 pub struct Tray {
@@ -44,6 +76,22 @@ pub struct Tray {
     record: MenuItem,
     pause: MenuItem,
     replay: MenuItem,
+    codec_h264: CheckMenuItem,
+    codec_hevc: CheckMenuItem,
+    codec_av1: CheckMenuItem,
+    quality_low: CheckMenuItem,
+    quality_medium: CheckMenuItem,
+    quality_high: CheckMenuItem,
+    quality_cqp_18: CheckMenuItem,
+    quality_cqp_23: CheckMenuItem,
+    quality_cqp_28: CheckMenuItem,
+    quality_custom: CheckMenuItem,
+    audio_system: CheckMenuItem,
+    audio_mic: CheckMenuItem,
+    audio_mixed: CheckMenuItem,
+    audio_separate: CheckMenuItem,
+    audio_both: CheckMenuItem,
+    checks_dirty: Arc<AtomicBool>,
     idle_icon: Icon,
     recording_icon: Icon,
     replay_icon: Icon,
@@ -58,11 +106,62 @@ impl Tray {
         on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let item = |id: &str, text: &str, enabled: bool| MenuItem::with_id(id, text, enabled, None);
+        let check = |id: &str, text: &str, enabled: bool, checked: bool| CheckMenuItem::with_id(id, text, enabled, checked, None);
         let status = item("status", "SlimFrames", false);
         let save_replay = item("save_replay", "Save Replay", false);
         let record = item("record", "Start Recording", true);
         let pause = item("pause", "Pause Recording", false);
         let replay = item("replay", "Start Replay Buffer", true);
+
+        let codec_h264 = check("codec_h264", "H.264 (Compatible)", true, true);
+        let codec_hevc = check("codec_hevc", "HEVC (Unavailable)", false, false);
+        let codec_av1 = check("codec_av1", "AV1 (Unavailable)", false, false);
+        let codec_menu = Submenu::new("Codec", true);
+        codec_menu.append_items(&[&codec_h264, &codec_hevc, &codec_av1]).map_err(|e| e.to_string())?;
+
+        let quality_low = check("quality_low", "Low", true, false);
+        let quality_medium = check("quality_medium", "Medium", true, true);
+        let quality_high = check("quality_high", "High", true, false);
+        let quality_cqp_18 = check("quality_cqp_18", "CQP 18 (Near Lossless)", true, false);
+        let quality_cqp_23 = check("quality_cqp_23", "CQP 23 (Balanced)", true, false);
+        let quality_cqp_28 = check("quality_cqp_28", "CQP 28 (Compact)", true, false);
+        let quality_custom = check("quality_custom", "Custom (None)", false, false);
+        let quality_edit = item("quality_edit", "Configure Custom in settings.json...", true);
+        let quality_menu = Submenu::new("Quality", true);
+        quality_menu
+            .append_items(&[
+                &quality_low,
+                &quality_medium,
+                &quality_high,
+                &PredefinedMenuItem::separator(),
+                &quality_cqp_18,
+                &quality_cqp_23,
+                &quality_cqp_28,
+                &PredefinedMenuItem::separator(),
+                &quality_custom,
+                &quality_edit,
+            ])
+            .map_err(|e| e.to_string())?;
+
+        let audio_system = check("audio_system", "System Audio", true, true);
+        let audio_mic = check("audio_mic", "Microphone", true, false);
+        let audio_mode_header = item("audio_mode_header", "Track Layout", false);
+        let audio_mixed = check("audio_mixed", "Mixed (Single Track)", true, true);
+        let audio_separate = check("audio_separate", "Separate Tracks (System / Mic)", true, false);
+        let audio_both = check("audio_both", "Mixed + Separate (3 Tracks)", true, false);
+        let audio_menu = Submenu::new("Audio", true);
+        audio_menu
+            .append_items(&[
+                &audio_system,
+                &audio_mic,
+                &PredefinedMenuItem::separator(),
+                &audio_mode_header,
+                &audio_mixed,
+                &audio_separate,
+                &audio_both,
+            ])
+            .map_err(|e| e.to_string())?;
+
         let open_folder = item("open_folder", "Open Output Folder", true);
         let open_config = item("open_config", "Open Settings (settings.json)", true);
         let reload_config = item("reload_config", "Reload Settings", true);
@@ -77,6 +176,10 @@ impl Tray {
             &pause,
             &PredefinedMenuItem::separator(),
             &replay,
+            &PredefinedMenuItem::separator(),
+            &codec_menu,
+            &quality_menu,
+            &audio_menu,
             &PredefinedMenuItem::separator(),
             &open_folder,
             &open_config,
@@ -96,8 +199,13 @@ impl Tray {
             .build()
             .map_err(|e| e.to_string())?;
 
-        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-            if let Some((_, command)) = ITEMS.iter().find(|(id, _)| event.id == MenuId::new(id)) {
+        let checks_dirty = Arc::new(AtomicBool::new(false));
+        let dirty = checks_dirty.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some((_, command, is_check)) = ITEMS.iter().find(|(id, _, _)| event.id == MenuId::new(id)) {
+                if *is_check {
+                    dirty.store(true, Ordering::Release);
+                }
                 on_command(*command);
             }
         })));
@@ -109,6 +217,22 @@ impl Tray {
             record,
             pause,
             replay,
+            codec_h264,
+            codec_hevc,
+            codec_av1,
+            quality_low,
+            quality_medium,
+            quality_high,
+            quality_cqp_18,
+            quality_cqp_23,
+            quality_cqp_28,
+            quality_custom,
+            audio_system,
+            audio_mic,
+            audio_mixed,
+            audio_separate,
+            audio_both,
+            checks_dirty,
             idle_icon,
             recording_icon,
             replay_icon,
@@ -117,7 +241,11 @@ impl Tray {
     }
 
     pub fn update(&mut self, state: TrayState) {
+        let dirty = self.checks_dirty.swap(false, Ordering::AcqRel);
         if self.shown.as_ref() == Some(&state) {
+            if dirty {
+                self.sync_checks(&state);
+            }
             return;
         }
         self.status.set_text(&state.status_text);
@@ -134,6 +262,20 @@ impl Tray {
 
         self.replay.set_text(if state.replay { "Stop Replay Buffer" } else { "Start Replay Buffer" });
 
+        self.codec_hevc.set_text(if state.codec_support.hevc { "HEVC (Smaller Files)" } else { "HEVC (Unavailable)" });
+        self.codec_hevc.set_enabled(state.codec_support.hevc);
+        self.codec_av1.set_text(if state.codec_support.av1 { "AV1 (Best Compression)" } else { "AV1 (Unavailable)" });
+        self.codec_av1.set_enabled(state.codec_support.av1);
+
+        let custom_text = match state.quality {
+            Quality::BitrateKbps(kbps) => format!("Custom {kbps} kbps"),
+            Quality::Cqp(qp) if !matches!(qp, 18 | 23 | 28) => format!("Custom CQP {qp}"),
+            _ => "Custom (via settings.json)".to_owned(),
+        };
+        self.quality_custom.set_text(custom_text);
+
+        self.sync_checks(&state);
+
         let tooltip = format!("SlimFrames - {}", state.status_text);
         let _ = self.icon.set_tooltip(Some(tooltip));
         let icon = if state.recording {
@@ -145,6 +287,28 @@ impl Tray {
         };
         let _ = self.icon.set_icon(Some(icon.clone()));
         self.shown = Some(state);
+    }
+
+    fn sync_checks(&self, state: &TrayState) {
+        self.codec_h264.set_checked(state.codec == VideoCodec::H264);
+        self.codec_hevc.set_checked(state.codec == VideoCodec::HEVC);
+        self.codec_av1.set_checked(state.codec == VideoCodec::AV1);
+
+        self.quality_low.set_checked(state.quality == Quality::Low);
+        self.quality_medium.set_checked(state.quality == Quality::Medium);
+        self.quality_high.set_checked(state.quality == Quality::High);
+        self.quality_cqp_18.set_checked(state.quality == Quality::Cqp(18));
+        self.quality_cqp_23.set_checked(state.quality == Quality::Cqp(23));
+        self.quality_cqp_28.set_checked(state.quality == Quality::Cqp(28));
+        let is_custom = matches!(state.quality, Quality::BitrateKbps(_))
+            || matches!(state.quality, Quality::Cqp(qp) if !matches!(qp, 18 | 23 | 28));
+        self.quality_custom.set_checked(is_custom);
+
+        self.audio_system.set_checked(state.system_audio);
+        self.audio_mic.set_checked(state.mic);
+        self.audio_mixed.set_checked(state.audio_tracks == AudioTracks::Mixed);
+        self.audio_separate.set_checked(state.audio_tracks == AudioTracks::Separate);
+        self.audio_both.set_checked(state.audio_tracks == AudioTracks::MixedAndSeparate);
     }
 }
 

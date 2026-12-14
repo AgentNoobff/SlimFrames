@@ -1,6 +1,6 @@
 //! Capture sources, recording settings, and placement helpers.
 
-use crate::config::{Quality, Region, Resolution, SourceTarget};
+use crate::config::{Quality, Region, Resolution, SourceTarget, VideoCodec};
 pub use crate::platform::capture::{Session, list_sources};
 
 /// Returns the part of a `size` source that is recorded or captured (all of it without a region).
@@ -51,11 +51,12 @@ pub fn resolve_source(target: &SourceTarget) -> Result<Source, String> {
 
 #[derive(Clone)]
 pub struct RecordConfig {
+    pub codec: VideoCodec,
     pub quality: Quality,
     pub resolution: Resolution,
     pub keyframe_interval: u32,
     pub stretch_16_9: bool,
-    pub audio: bool,
+    pub audio_tracks: usize,
     pub region: Option<Region>,
 }
 

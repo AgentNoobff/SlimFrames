@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::audio::{Input, InputKind, Mixer};
-use crate::capture::{RecordConfig, Session, SessionOptions, resolve_source};
-use crate::config::{self, Config};
+use crate::capture::{RecordConfig, Session, SessionOptions, SourceId, resolve_source};
+use crate::config::{self, AudioTracks, Config, Quality, VideoCodec};
 use crate::hotkeys::{Binding, GlobalHotkeys};
 use crate::platform::encoder::{Encoder, PendingFile};
 use crate::platform::sys;
@@ -117,8 +117,6 @@ fn run_inner() -> Result<(), String> {
         return Ok(());
     }
 
-    crate::platform::encoder::list_hardware_encoders_early();
-
     let mut config = Config::load();
     config.ensure_exists();
 
@@ -129,6 +127,19 @@ fn run_inner() -> Result<(), String> {
     let hwnd = create_message_window()?;
     let wake = DaemonWake(hwnd.0 as isize);
     let events: Arc<Mutex<Vec<DaemonEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let monitor_handle = resolve_source(&config.source).ok().and_then(|s| match s.id {
+        SourceId::Monitor(h) => Some(h),
+        SourceId::Window(_) => None,
+    });
+    {
+        let events = events.clone();
+        let wake = wake.clone();
+        crate::platform::encoder::probe_encoders_early(monitor_handle, move || {
+            events.lock().unwrap().push(DaemonEvent::SessionWake);
+            wake.wake();
+        });
+    }
 
     let tray = {
         let events = events.clone();
@@ -295,6 +306,35 @@ impl Daemon {
             TrayCommand::ToggleRecording => self.handle_action(Action::ToggleRecording, false),
             TrayCommand::TogglePause => self.handle_action(Action::TogglePause, false),
             TrayCommand::ToggleReplay => self.handle_action(Action::ToggleReplay, false),
+            TrayCommand::SetCodec(codec) => {
+                if codec != VideoCodec::H264 && !crate::platform::encoder::codec_support().supports(codec) {
+                    self.flash(&format!("{} encoder unavailable on this GPU", codec.label()), false);
+                    return;
+                }
+                self.apply_tray_setting(|c| c.codec = codec, format!("Codec {}", codec.label()));
+            }
+            TrayCommand::SetQuality(quality) => {
+                self.apply_tray_setting(|c| c.quality = quality, quality_label(quality));
+            }
+            TrayCommand::ToggleSystemAudio => {
+                let next = !self.config.system_audio;
+                let msg = if next { "System audio on" } else { "System audio off" }.to_owned();
+                self.apply_tray_setting(|c| c.system_audio = next, msg);
+            }
+            TrayCommand::ToggleMic => {
+                let next = !self.config.mic;
+                let msg = if next { "Microphone on" } else { "Microphone off" }.to_owned();
+                self.apply_tray_setting(|c| c.mic = next, msg);
+            }
+            TrayCommand::SetAudioTracks(tracks) => {
+                let msg = match tracks {
+                    AudioTracks::Mixed => "Audio tracks Mixed",
+                    AudioTracks::Separate => "Audio tracks Separate",
+                    AudioTracks::MixedAndSeparate => "Audio tracks Mixed + Separate",
+                }
+                .to_owned();
+                self.apply_tray_setting(|c| c.audio_tracks = tracks, msg);
+            }
             TrayCommand::OpenFolder => sys::open_folder(&self.config.output_dir),
             TrayCommand::OpenConfig => {
                 self.config.ensure_exists();
@@ -305,6 +345,25 @@ impl Daemon {
             TrayCommand::ReloadConfig => self.reload_config(),
             TrayCommand::Exit => self.should_exit = true,
         }
+    }
+
+    fn apply_tray_setting(&mut self, update: impl FnOnce(&mut Config), message: String) {
+        if self.is_recording() {
+            self.flash("Stop recording before changing video or audio settings", false);
+            return;
+        }
+        let prev = self.config.clone();
+        update(&mut self.config);
+        if self.config == prev {
+            return;
+        }
+        let _ = self.config.save();
+        self.config_mtime = config_mtime();
+        if self.is_replaying() && self.config.session_changed(&prev) {
+            self.stop_idle_session();
+            self.start_replay(false);
+        }
+        self.flash(&message, self.is_replaying());
     }
 
     fn handle_action(&mut self, action: Action, via_hotkey: bool) {
@@ -355,16 +414,9 @@ impl Daemon {
             }
         };
 
-        let mut audio_inputs = Vec::new();
-        if self.config.system_audio {
-            audio_inputs.push(Input::start(InputKind::System, self.config.system_device.clone(), self.config.system_volume));
-        }
-        if self.config.mic {
-            audio_inputs.push(Input::start(InputKind::Microphone, self.config.mic_device.clone(), self.config.mic_volume));
-        }
-
+        let (audio_inputs, audio_tracks) = build_audio_plan(&self.config);
         let shared_inputs: Vec<_> = audio_inputs.iter().map(|i| i.shared.clone()).collect();
-        let has_audio = !shared_inputs.is_empty();
+        let track_count = audio_tracks.len();
 
         let opts = SessionOptions {
             source: source.id,
@@ -373,11 +425,12 @@ impl Daemon {
             cfr: self.config.cfr,
             game_priority: self.config.game_priority,
             record: Some(RecordConfig {
+                codec: self.config.codec,
                 quality: self.config.quality,
                 resolution: self.config.resolution,
                 keyframe_interval: self.config.keyframe_interval,
                 stretch_16_9: self.config.stretch_16_9,
-                audio: has_audio,
+                audio_tracks: track_count,
                 region: self.config.region,
             }),
         };
@@ -397,11 +450,11 @@ impl Daemon {
             }
         };
 
-        let mixer = has_audio.then(|| {
+        let mixer = (!audio_tracks.is_empty()).then(|| {
             let shared = session.shared.clone();
-            Mixer::start(shared_inputs, shared.encoder_ready.clone(), shared.clock.clone(), move |pcm| {
+            Mixer::start(shared_inputs, audio_tracks, shared.encoder_ready.clone(), shared.clock.clone(), move |track, pcm| {
                 if let Some(enc) = shared.encoder.lock().unwrap().as_ref() {
-                    enc.push_audio(pcm);
+                    enc.push_audio(track, pcm);
                 }
             })
         });
@@ -561,17 +614,22 @@ impl Daemon {
     }
 
     fn check_active_session(&mut self) {
-        let (failed, finished) = match &self.rec {
+        let (fallback, failed, finished) = match &self.rec {
             RecState::Active { session, .. } => {
+                let fallback = session.shared.fallback_notice.lock().unwrap().take();
                 let outputs = session.shared.outputs.lock().unwrap();
                 let err = outputs.encoder_error().map(str::to_owned).or_else(|| {
                     outputs.failed().then(|| "recording write error".to_owned())
                 });
                 drop(outputs);
-                (err, session.is_finished())
+                (fallback, err, session.is_finished())
             }
             _ => return,
         };
+
+        if let Some(notice) = fallback {
+            self.flash(&notice, false);
+        }
 
         if failed.is_none() && !finished {
             return;
@@ -690,16 +748,22 @@ impl Daemon {
         let replay = self.is_replaying();
         let paused = self.is_paused();
 
+        let active_codec = match &self.rec {
+            RecState::Active { session, .. } => session.shared.active_codec.lock().unwrap().unwrap_or(self.config.codec),
+            _ => self.config.codec,
+        };
+
         let status_text = if let RecState::Active { session, .. } = &self.rec {
             let outputs = session.shared.outputs.lock().unwrap();
             let rec_secs = outputs.recorded().as_secs();
             drop(outputs);
             let res = self.config.resolution.label();
             let fps = self.config.fps;
+            let codec = active_codec.label();
             match (recording, paused, replay) {
-                (true, true, _) => format!("Paused · {:02}:{:02} ({res}{fps})", rec_secs / 60, rec_secs % 60),
-                (true, false, _) => format!("Recording · {:02}:{:02} ({res}{fps})", rec_secs / 60, rec_secs % 60),
-                (false, _, true) => format!("Replay Buffer · {}s ({res}{fps})", self.config.replay_seconds),
+                (true, true, _) => format!("Paused · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
+                (true, false, _) => format!("Recording · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
+                (false, _, true) => format!("Replay Buffer · {}s ({res}{fps} {codec})", self.config.replay_seconds),
                 _ => "Starting...".into(),
             }
         } else if matches!(self.rec, RecState::Saving(_)) {
@@ -716,6 +780,12 @@ impl Daemon {
             save_hotkey: self.config.hotkeys.save_replay.clone(),
             record_hotkey: self.config.hotkeys.record.clone(),
             pause_hotkey: self.config.hotkeys.pause.clone(),
+            codec: self.config.codec,
+            codec_support: crate::platform::encoder::codec_support(),
+            quality: self.config.quality,
+            system_audio: self.config.system_audio,
+            mic: self.config.mic,
+            audio_tracks: self.config.audio_tracks,
         });
     }
 
@@ -740,6 +810,39 @@ impl Daemon {
         for mut job in self.jobs.drain(..) {
             job.join();
         }
+    }
+}
+
+fn build_audio_plan(config: &Config) -> (Vec<Input>, Vec<Vec<usize>>) {
+    let mut inputs = Vec::new();
+    let sys_idx = config.system_audio.then(|| {
+        let idx = inputs.len();
+        inputs.push(Input::start(InputKind::System, config.system_device.clone(), config.system_volume));
+        idx
+    });
+    let mic_idx = config.mic.then(|| {
+        let idx = inputs.len();
+        inputs.push(Input::start(InputKind::Microphone, config.mic_device.clone(), config.mic_volume));
+        idx
+    });
+    let tracks = match (sys_idx, mic_idx, config.audio_tracks) {
+        (None, None, _) => Vec::new(),
+        (Some(s), None, _) => vec![vec![s]],
+        (None, Some(m), _) => vec![vec![m]],
+        (Some(s), Some(m), AudioTracks::Mixed) => vec![vec![s, m]],
+        (Some(s), Some(m), AudioTracks::Separate) => vec![vec![s], vec![m]],
+        (Some(s), Some(m), AudioTracks::MixedAndSeparate) => vec![vec![s, m], vec![s], vec![m]],
+    };
+    (inputs, tracks)
+}
+
+fn quality_label(quality: Quality) -> String {
+    match quality {
+        Quality::Low => "Quality Low".into(),
+        Quality::Medium => "Quality Medium".into(),
+        Quality::High => "Quality High".into(),
+        Quality::BitrateKbps(kbps) => format!("Bitrate {kbps} kbps"),
+        Quality::Cqp(qp) => format!("Quality CQP {qp}"),
     }
 }
 

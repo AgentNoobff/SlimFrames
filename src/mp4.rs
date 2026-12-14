@@ -1231,4 +1231,90 @@ pub(crate) mod tests {
         assert_eq!(u64_at(&mdhd, 24).unwrap(), 5_000_000_000);
         assert_eq!(&mdhd[32..], &[0x55, 0xC4, 0, 0], "language kept");
     }
+
+    #[test]
+    fn a_three_track_fragmented_file_is_converted_and_repaired() {
+        let trak = |id: u32, scale: u32, handler: &[u8; 4], entry: &[u8; 4]| {
+            let tkhd = full(b"tkhd", 0, 1, &[be(&[0, 0, id, 0, 0]), vec![0; 60]].concat());
+            let mdhd = full(b"mdhd", 0, 0, &[be(&[0, 0, scale, 0]), vec![0; 4]].concat());
+            let hdlr = full(b"hdlr", 0, 0, &[vec![0; 4], handler.to_vec(), vec![0; 13]].concat());
+            let stsd = full(b"stsd", 0, 0, &[be(&[1]), bx(entry, &[7; 20])].concat());
+            let stbl = bx(
+                b"stbl",
+                &[
+                    stsd,
+                    full(b"stts", 0, 0, &be(&[0])),
+                    full(b"stsc", 0, 0, &be(&[0])),
+                    full(b"stsz", 0, 0, &be(&[0, 0])),
+                    full(b"stco", 0, 0, &be(&[0])),
+                ]
+                .concat(),
+            );
+            let minf = bx(b"minf", &[full(b"vmhd", 0, 1, &[0; 8]), bx(b"dinf", &full(b"dref", 0, 0, &be(&[0]))), stbl].concat());
+            bx(b"trak", &[tkhd, bx(b"mdia", &[mdhd, hdlr, minf].concat())].concat())
+        };
+        let trex = |id: u32| full(b"trex", 0, 0, &be(&[id, 1, 0, 0, 0]));
+        let init = bx(
+            b"moov",
+            &[
+                full(b"mvhd", 1, 0, &[vec![0; 16], be(&[60_000]), vec![0; 88]].concat()),
+                trak(1, 60_000, b"vide", b"hvc1"),
+                trak(2, 48_000, b"soun", b"mp4a"),
+                trak(3, 48_000, b"soun", b"mp4a"),
+                bx(b"mvex", &[trex(1), trex(2), trex(3)].concat()),
+            ]
+            .concat(),
+        );
+        let v = video(&[200, 30], &[0, 0]);
+        let a1 = audio(2);
+        let a2 = audio(3);
+        let traf = |id: u32, samples: &[Sample], offset: Option<u32>| {
+            let mut body = be(&[samples.len() as u32]);
+            if let Some(off) = offset {
+                body.extend(be(&[off]));
+            }
+            for s in samples {
+                let flags = if s.sync { 0 } else { 0x1_0000 };
+                body.extend(be(&[s.duration, s.size, flags, s.offset as i32 as u32]));
+            }
+            let trun_flags = if offset.is_some() { 0xF01 } else { 0xF00 };
+            bx(b"traf", &[full(b"tfhd", 0, 0, &be(&[id])), full(b"trun", 1, trun_flags, &body)].concat())
+        };
+        let build_moof = |data_off: u32| {
+            bx(
+                b"moof",
+                &[
+                    full(b"mfhd", 0, 0, &be(&[1])),
+                    traf(1, &v, Some(data_off)),
+                    traf(2, &a1, None),
+                    traf(3, &a2, None),
+                ]
+                .concat(),
+            )
+        };
+        let moof = build_moof(0);
+        let moof = build_moof((moof.len() + 8) as u32);
+        let mdat: Vec<u8> = v
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| content(1, i, s.size))
+            .chain(a1.iter().enumerate().flat_map(|(i, s)| content(2, i, s.size)))
+            .chain(a2.iter().enumerate().flat_map(|(i, s)| content(3, i, s.size)))
+            .collect();
+        let file = [bx(b"ftyp", b"mp42\0\0\0\0mp41isom"), init, moof, bx(b"mdat", &mdat)].concat();
+        let out = converted(file, false).unwrap();
+        let (at, _) = *top_level(&out).last().unwrap();
+        let moov = parse(&out[at as usize + 8..]).unwrap();
+        let traks: Vec<&[Node]> = moov
+            .iter()
+            .filter_map(|n| match n {
+                Node::Container([b't', b'r', b'a', b'k'], c) => Some(c.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(traks.len(), 3);
+        assert_eq!(read_back(&out, traks[0]).len(), 2);
+        assert_eq!(read_back(&out, traks[1]).len(), 2);
+        assert_eq!(read_back(&out, traks[2]).len(), 3);
+    }
 }

@@ -8,27 +8,95 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub const MIN_BITRATE_KBPS: u32 = 500;
+pub const MAX_BITRATE_KBPS: u32 = 150_000;
+pub const MIN_CQP: u32 = 1;
+pub const MAX_CQP: u32 = 51;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum VideoCodec {
+    #[default]
+    #[serde(alias = "h264", alias = "h.264", alias = "avc")]
+    H264,
+    #[serde(alias = "hevc", alias = "h265", alias = "h.265")]
+    HEVC,
+    #[serde(alias = "av1")]
+    AV1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::HEVC => "HEVC",
+            Self::AV1 => "AV1",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RateControl {
+    Vbr { bitrate_bps: u32 },
+    Cqp { qp: u32, nominal_bitrate_bps: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Quality {
     #[serde(alias = "low")]
     Low,
+    #[default]
     #[serde(alias = "medium")]
     Medium,
     #[serde(alias = "high")]
     High,
+    #[serde(rename = "bitrate_kbps", alias = "BitrateKbps", alias = "bitrate")]
+    BitrateKbps(u32),
+    #[serde(rename = "cqp", alias = "Cqp", alias = "qp")]
+    Cqp(u32),
 }
 
 impl Quality {
-    /// Bitrate scaled from a 1080p60 reference by pixel rate.
-    pub fn bitrate(self, width: u32, height: u32, fps: u32) -> u32 {
-        let reference = match self {
-            Self::Low => 6_000_000.0,
-            Self::Medium => 12_000_000.0,
-            Self::High => 24_000_000.0,
+    /// Target bitrate for preset modes scaled from a 1080p60 reference by pixel rate and codec.
+    pub fn bitrate(self, codec: VideoCodec, width: u32, height: u32, fps: u32) -> u32 {
+        if let Self::BitrateKbps(kbps) = self {
+            return kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS) * 1_000;
+        }
+        let reference = match (codec, self) {
+            (VideoCodec::H264, Self::Low) => 6_000_000.0,
+            (VideoCodec::H264, Self::High) => 24_000_000.0,
+            (VideoCodec::H264, _) => 12_000_000.0,
+            (VideoCodec::HEVC, Self::Low) => 4_500_000.0,
+            (VideoCodec::HEVC, Self::High) => 18_000_000.0,
+            (VideoCodec::HEVC, _) => 9_000_000.0,
+            (VideoCodec::AV1, Self::Low) => 4_000_000.0,
+            (VideoCodec::AV1, Self::High) => 16_000_000.0,
+            (VideoCodec::AV1, _) => 8_000_000.0,
         };
         let pixel_rate = width as f64 * height as f64 * fps as f64 / (1920.0 * 1080.0 * 60.0);
         (reference * pixel_rate).clamp(1_500_000.0, 80_000_000.0) as u32
     }
+
+    pub fn rate_control(self, codec: VideoCodec, width: u32, height: u32, fps: u32) -> RateControl {
+        match self {
+            Self::Cqp(qp) => RateControl::Cqp {
+                qp: qp.clamp(MIN_CQP, MAX_CQP),
+                nominal_bitrate_bps: Self::Medium.bitrate(codec, width, height, fps),
+            },
+            _ => RateControl::Vbr {
+                bitrate_bps: self.bitrate(codec, width, height, fps),
+            },
+        }
+    }
+}
+
+/// How enabled audio inputs are laid out inside the MP4 container.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTracks {
+    #[default]
+    Mixed,
+    Separate,
+    MixedAndSeparate,
 }
 
 /// Maximum stretched frame width in pixels (3840x2160 at 60 fps is 1,944,000 macroblocks/s,
@@ -170,8 +238,9 @@ pub struct Config {
     pub fps: u32,
     /// Target output resolution, scaled down on the GPU if the capture is larger.
     pub resolution: Resolution,
-    /// Seconds between H.264 keyframes (1..=2).
+    /// Seconds between keyframes (1..=2).
     pub keyframe_interval: u32,
+    pub codec: VideoCodec,
     pub quality: Quality,
     pub stretch_16_9: bool,
     pub cursor: bool,
@@ -187,6 +256,8 @@ pub struct Config {
     pub mic: bool,
     pub mic_volume: f32,
     pub mic_device: Option<String>,
+    /// Layout of audio tracks inside the MP4 container when audio sources are enabled.
+    pub audio_tracks: AudioTracks,
     /// Display or window to capture.
     pub source: SourceTarget,
     /// Optional sub-region of the source to record.
@@ -211,6 +282,7 @@ impl Default for Config {
             fps: 60,
             resolution: Resolution::P1080,
             keyframe_interval: 2,
+            codec: VideoCodec::H264,
             quality: Quality::Medium,
             stretch_16_9: false,
             cursor: true,
@@ -222,6 +294,7 @@ impl Default for Config {
             mic: false,
             mic_volume: 1.0,
             mic_device: None,
+            audio_tracks: AudioTracks::Mixed,
             source: SourceTarget::PrimaryMonitor,
             region: None,
             flash_hud: true,
@@ -289,6 +362,11 @@ impl Config {
         self.replay_seconds = self.replay_seconds.clamp(5, 600);
         self.fps = self.fps.clamp(1, 240);
         self.keyframe_interval = self.keyframe_interval.clamp(1, 2);
+        match &mut self.quality {
+            Quality::BitrateKbps(kbps) => *kbps = (*kbps).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            Quality::Cqp(qp) => *qp = (*qp).clamp(MIN_CQP, MAX_CQP),
+            Quality::Low | Quality::Medium | Quality::High => {}
+        }
         for volume in [&mut self.system_volume, &mut self.mic_volume] {
             *volume = volume.clamp(0.0, MAX_VOLUME);
         }
@@ -334,6 +412,7 @@ impl Config {
         self.fps != other.fps
             || self.resolution != other.resolution
             || self.keyframe_interval != other.keyframe_interval
+            || self.codec != other.codec
             || self.quality != other.quality
             || self.stretch_16_9 != other.stretch_16_9
             || self.cursor != other.cursor
@@ -345,6 +424,7 @@ impl Config {
             || self.mic != other.mic
             || self.mic_volume != other.mic_volume
             || self.mic_device != other.mic_device
+            || self.audio_tracks != other.audio_tracks
             || self.source != other.source
             || self.region != other.region
     }
@@ -393,9 +473,12 @@ mod tests {
         assert_eq!(cfg.replay_seconds, 30);
         assert_eq!(cfg.resolution, Resolution::P1080);
         assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.codec, VideoCodec::H264);
+        assert_eq!(cfg.quality, Quality::Medium);
         assert!(!cfg.cfr);
         assert!(cfg.system_audio);
         assert!(!cfg.mic);
+        assert_eq!(cfg.audio_tracks, AudioTracks::Mixed);
         assert_eq!(cfg.hotkeys.save_replay.as_deref(), Some("Alt+H"));
         assert_eq!(cfg.hotkeys.record.as_deref(), Some("Ctrl+Alt+R"));
     }
@@ -441,11 +524,18 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_scales_with_pixel_rate() {
-        assert_eq!(Quality::Medium.bitrate(1920, 1080, 60), 12_000_000);
-        assert_eq!(Quality::Medium.bitrate(1920, 1080, 30), 6_000_000);
-        assert_eq!(Quality::High.bitrate(3840, 2160, 60), 80_000_000);
-        assert_eq!(Quality::Low.bitrate(640, 360, 30), 1_500_000);
+    fn bitrate_scales_with_pixel_rate_and_codec() {
+        assert_eq!(Quality::Medium.bitrate(VideoCodec::H264, 1920, 1080, 60), 12_000_000);
+        assert_eq!(Quality::Medium.bitrate(VideoCodec::H264, 1920, 1080, 30), 6_000_000);
+        assert_eq!(Quality::High.bitrate(VideoCodec::H264, 3840, 2160, 60), 80_000_000);
+        assert_eq!(Quality::Low.bitrate(VideoCodec::H264, 640, 360, 30), 1_500_000);
+        assert_eq!(Quality::Medium.bitrate(VideoCodec::HEVC, 1920, 1080, 60), 9_000_000);
+        assert_eq!(Quality::Medium.bitrate(VideoCodec::AV1, 1920, 1080, 60), 8_000_000);
+        assert_eq!(Quality::BitrateKbps(15_000).bitrate(VideoCodec::AV1, 1920, 1080, 60), 15_000_000);
+        assert_eq!(
+            Quality::Cqp(22).rate_control(VideoCodec::HEVC, 1920, 1080, 60),
+            RateControl::Cqp { qp: 22, nominal_bitrate_bps: 9_000_000 }
+        );
     }
 
     #[test]
@@ -496,13 +586,13 @@ mod tests {
             write_replacing(&path, json.as_bytes()).unwrap();
             Config::load_from(&path)
         };
-        let wild = load(r#"{"replay_seconds": 86400, "fps": 0, "keyframe_interval": 10, "mic_volume": 5.0, "output_dir": ""}"#.to_owned());
-        let huge = load(r#"{"replay_seconds": 1, "fps": 3000000000, "keyframe_interval": 0, "system_volume": -1.0, "output_dir": "videos"}"#.to_owned());
-        let fine = load(serde_json::json!({"replay_seconds": 90, "fps": 30, "resolution": "720p", "output_dir": absolute}).to_string());
+        let wild = load(r#"{"replay_seconds": 86400, "fps": 0, "keyframe_interval": 10, "mic_volume": 5.0, "output_dir": "", "quality": {"cqp": 99}}"#.to_owned());
+        let huge = load(r#"{"replay_seconds": 1, "fps": 3000000000, "keyframe_interval": 0, "system_volume": -1.0, "output_dir": "videos", "quality": {"bitrate_kbps": 999999}}"#.to_owned());
+        let fine = load(serde_json::json!({"replay_seconds": 90, "fps": 30, "resolution": "720p", "codec": "hevc", "audio_tracks": "mixed_and_separate", "output_dir": absolute}).to_string());
         fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((wild.replay_seconds, wild.fps, wild.keyframe_interval, wild.mic_volume), (600, 1, 2, MAX_VOLUME));
-        assert_eq!((huge.replay_seconds, huge.fps, huge.keyframe_interval, huge.system_volume), (5, 240, 1, 0.0));
-        assert_eq!((fine.replay_seconds, fine.fps, fine.resolution, fine.output_dir), (90, 30, Resolution::P720, absolute));
+        assert_eq!((wild.replay_seconds, wild.fps, wild.keyframe_interval, wild.mic_volume, wild.quality), (600, 1, 2, MAX_VOLUME, Quality::Cqp(MAX_CQP)));
+        assert_eq!((huge.replay_seconds, huge.fps, huge.keyframe_interval, huge.system_volume, huge.quality), (5, 240, 1, 0.0, Quality::BitrateKbps(MAX_BITRATE_KBPS)));
+        assert_eq!((fine.replay_seconds, fine.fps, fine.resolution, fine.codec, fine.audio_tracks, fine.output_dir), (90, 30, Resolution::P720, VideoCodec::HEVC, AudioTracks::MixedAndSeparate, absolute));
     }
 
     #[test]
@@ -512,11 +602,20 @@ mod tests {
     }
 
     #[test]
-    fn changing_cfr_marks_session_changed() {
+    fn changing_session_fields_marks_session_changed() {
         let a = Config::default();
         let mut b = a.clone();
         assert!(!a.session_changed(&b));
         b.cfr = true;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.codec = VideoCodec::AV1;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.audio_tracks = AudioTracks::Separate;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.quality = Quality::Cqp(20);
         assert!(a.session_changed(&b));
     }
 }

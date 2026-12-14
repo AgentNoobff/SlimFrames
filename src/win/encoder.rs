@@ -1,8 +1,8 @@
-//! Hardware H.264 encoder producing VFR (or optional CFR) MP4 output.
+//! Hardware H.264/HEVC/AV1 encoder producing VFR (or optional CFR) MP4 output.
 //!
 //! When no cursor overlay is needed, `push_frame` converts directly from the capture texture
 //! into an NV12 texture ring via `ID3D11VideoProcessor`. Otherwise it copies onto a BGRA canvas,
-//! draws the cursor quad, and converts to NV12 for Media Foundation H.264.
+//! draws the cursor quad, and converts to NV12 for Media Foundation.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -24,10 +24,11 @@ use windows::core::Interface;
 
 use super::capture::WakeCallback;
 use super::cursor::{CursorOverlay, CursorSample, map_cursor_placement};
-use super::mf::{Aac, Converter, H264, Media, Mp4, Scaler, VideoEvent};
-pub use super::mf::list_hardware_encoders_early;
+use super::mf::{Aac, Converter, Media, Mp4, Scaler, VideoEncoder, VideoEvent, mark_codec_unsupported};
+pub use super::mf::{CodecSupport, codec_support, probe_encoders_early};
 use crate::capture::{Placement, placement};
-use crate::media::{self, Clock, Muxer, Packet, TICKS_PER_SECOND};
+use crate::config::{Quality, VideoCodec};
+use crate::media::{self, Clock, Muxer, Packet, Stream, TICKS_PER_SECOND};
 
 /// NV12 texture ring (24 textures, ~74 MB at 1080p or ~33 MB at 720p).
 /// QuickSync with `LowLatencyMode = false` can hold ~14 surfaces in-flight, so 24 slots leave
@@ -41,9 +42,10 @@ pub struct EncoderSettings {
     pub input: (u32, u32),
     pub output: (u32, u32),
     pub fps: u32,
-    pub bitrate: u32,
+    pub codec: VideoCodec,
+    pub quality: Quality,
     pub gop_seconds: u32,
-    pub audio: bool,
+    pub audio_tracks: usize,
     pub stretch_16_9: bool,
     pub cfr: bool,
     pub game_priority: bool,
@@ -62,18 +64,20 @@ pub type PendingFile = media::PendingFile<Com<Mp4>>;
 impl Muxer for Com<Mp4> {
     type Format = Com<IMFMediaType>;
 
-    fn create(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+    fn create(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Mp4::create(path, &video.0, audio.map(|a| &a.0), start).map(Com).map_err(|e| e.to_string())
+        let audio: Vec<IMFMediaType> = audio.iter().map(|a| a.0.clone()).collect();
+        Mp4::create(path, &video.0, &audio, start).map(Com).map_err(|e| e.to_string())
     }
 
-    fn create_replay(path: &Path, video: &Self::Format, audio: Option<&Self::Format>, start: i64) -> Result<Self, String> {
+    fn create_replay(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Mp4::create_replay(path, &video.0, audio.map(|a| &a.0), start).map(Com).map_err(|e| e.to_string())
+        let audio: Vec<IMFMediaType> = audio.iter().map(|a| a.0.clone()).collect();
+        Mp4::create_replay(path, &video.0, &audio, start).map(Com).map_err(|e| e.to_string())
     }
 
-    fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
-        self.0.write(video, packet).map_err(|e| e.to_string())
+    fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
+        self.0.write(stream, packet).map_err(|e| e.to_string())
     }
 
     fn finish(self) -> Result<(), String> {
@@ -161,7 +165,7 @@ pub struct Encoder {
     inner: Arc<Inner>,
     gpu: Mutex<Canvas>,
     throttle: Mutex<FrameThrottle>,
-    aac: Mutex<Option<Com<Aac>>>,
+    aac: Mutex<Vec<Com<Aac>>>,
     thread: Option<JoinHandle<()>>,
     area: (u32, u32),
     input: (u32, u32),
@@ -169,6 +173,8 @@ pub struct Encoder {
     device: Com<ID3D11Device>,
     stretch_16_9: bool,
     encoder_name: String,
+    active_codec: VideoCodec,
+    fallback_notice: Option<String>,
     _media: Media,
 }
 
@@ -197,15 +203,27 @@ impl Encoder {
         media: Media,
     ) -> Result<Self, String> {
         let fps = s.fps.max(1);
-        let h264 = H264::new(device, s.output, fps, s.bitrate, s.gop_seconds)
-            .map_err(|e| format!("could not start the H.264 encoder: {e}"))?;
-        let encoder_name = h264.name.clone();
-        let aac = if s.audio { Some(Aac::new().map_err(|e| e.to_string())?) } else { None };
-        let audio_format = match &aac {
-            Some(aac) => Some(Com(aac.output_type().map_err(|e| e.to_string())?)),
-            None => None,
+        let rc = s.quality.rate_control(s.codec, s.output.0, s.output.1, fps);
+        let (video, active_codec, fallback_notice) = match VideoEncoder::new(device, s.codec, s.output, fps, rc, s.gop_seconds) {
+            Ok(enc) => (enc, s.codec, None),
+            Err(e) if s.codec != VideoCodec::H264 => {
+                mark_codec_unsupported(s.codec);
+                let fallback_rc = s.quality.rate_control(VideoCodec::H264, s.output.0, s.output.1, fps);
+                let enc = VideoEncoder::new(device, VideoCodec::H264, s.output, fps, fallback_rc, s.gop_seconds)
+                    .map_err(|h| format!("could not start {} ({e}) or fallback H.264 encoder ({h})", s.codec.label()))?;
+                (enc, VideoCodec::H264, Some(format!("{} unavailable, fell back to H.264", s.codec.label())))
+            }
+            Err(e) => return Err(format!("could not start the {} encoder ({e})", s.codec.label())),
         };
-        outputs.lock().unwrap().set_audio_format(audio_format);
+        let encoder_name = video.name.clone();
+        let mut aac_encoders = Vec::with_capacity(s.audio_tracks);
+        let mut audio_formats = Vec::with_capacity(s.audio_tracks);
+        for _ in 0..s.audio_tracks {
+            let aac = Aac::new().map_err(|e| e.to_string())?;
+            audio_formats.push(Com(aac.output_type().map_err(|e| e.to_string())?));
+            aac_encoders.push(Com(aac));
+        }
+        outputs.lock().unwrap().set_audio_formats(audio_formats);
         let canvas = create_canvas(device, s.input, s.output).map_err(|e| e.to_string())?;
         let textures = canvas.converter.0.textures().into_iter().map(Com).collect();
         let inner = Arc::new(Inner {
@@ -225,12 +243,12 @@ impl Encoder {
             on_error,
         });
 
-        let h264 = Com(h264);
+        let video = Com(video);
         let thread = thread::Builder::new()
             .name("video-encoder".into())
             .spawn({
                 let inner = inner.clone();
-                move || encode_video(&inner, h264)
+                move || encode_video(&inner, video)
             })
             .map_err(|e| e.to_string())?;
 
@@ -238,7 +256,7 @@ impl Encoder {
             inner,
             gpu: Mutex::new(canvas),
             throttle: Mutex::new(FrameThrottle::new(fps)),
-            aac: Mutex::new(aac.map(Com)),
+            aac: Mutex::new(aac_encoders),
             thread: Some(thread),
             area: s.area,
             input: s.input,
@@ -246,6 +264,8 @@ impl Encoder {
             device: Com(device.clone()),
             stretch_16_9: s.stretch_16_9,
             encoder_name,
+            active_codec,
+            fallback_notice,
             _media: media,
         })
     }
@@ -331,11 +351,19 @@ impl Encoder {
         &self.encoder_name
     }
 
-    pub fn push_audio(&self, pcm: &[u8]) {
+    pub fn active_codec(&self) -> VideoCodec {
+        self.active_codec
+    }
+
+    pub fn take_fallback_notice(&mut self) -> Option<String> {
+        self.fallback_notice.take()
+    }
+
+    pub fn push_audio(&self, track: usize, pcm: &[u8]) {
         let mut guard = self.aac.lock().unwrap();
-        let Some(aac) = guard.as_mut() else { return };
+        let Some(aac) = guard.get_mut(track) else { return };
         match aac.0.encode(pcm) {
-            Ok(packets) => self.inner.output.lock().unwrap().audio(packets),
+            Ok(packets) => self.inner.output.lock().unwrap().audio(track, packets),
             Err(e) => self.inner.record_error(e.to_string()),
         }
     }
@@ -361,10 +389,13 @@ impl Encoder {
                 let _ = t.join();
             }
         }
-        if let Some(mut aac) = self.aac.lock().unwrap().take() {
+        let aacs = std::mem::take(&mut *self.aac.lock().unwrap());
+        if !aacs.is_empty() {
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            if let Ok(packets) = aac.0.drain() {
-                self.inner.output.lock().unwrap().audio(packets);
+            for (track, mut aac) in aacs.into_iter().enumerate() {
+                if let Ok(packets) = aac.0.drain() {
+                    self.inner.output.lock().unwrap().audio(track, packets);
+                }
             }
             if com {
                 unsafe { CoUninitialize() };
@@ -375,7 +406,7 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        if self.thread.is_some() || self.aac.lock().unwrap().is_some() {
+        if self.thread.is_some() || !self.aac.lock().unwrap().is_empty() {
             self.stop_threads();
             if let Some(file) = self.inner.output.lock().unwrap().take_file() {
                 let _ = file.finish();
@@ -605,8 +636,8 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
     FrameAction::CheckEvents
 }
 
-fn encode_video(inner: &Inner, h264: Com<H264>) {
-    let h264 = h264.0;
+fn encode_video(inner: &Inner, video: Com<VideoEncoder>) {
+    let video = video.0;
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _mm = super::sys::boost_capture_thread(inner.game_priority);
     inner.clock.restart();
@@ -622,7 +653,7 @@ fn encode_video(inner: &Inner, h264: Com<H264>) {
     loop {
         loop {
             let ev = if !need_input || draining {
-                match h264.next_event() {
+                match video.next_event() {
                     Ok(event) => Some(event),
                     Err(e) => {
                         inner.record_error(e.to_string());
@@ -630,7 +661,7 @@ fn encode_video(inner: &Inner, h264: Com<H264>) {
                     }
                 }
             } else {
-                match h264.try_next_event() {
+                match video.try_next_event() {
                     Ok(event) => event,
                     Err(e) => {
                         inner.record_error(e.to_string());
@@ -643,10 +674,10 @@ fn encode_video(inner: &Inner, h264: Com<H264>) {
                 VideoEvent::NeedInput if !draining => {
                     need_input = true;
                 }
-                VideoEvent::HaveOutput => match h264.pull() {
+                VideoEvent::HaveOutput => match video.pull() {
                     Ok(Some(packet)) => {
                         inner.queue.lock().unwrap().in_flight.pop_front();
-                        inner.output.lock().unwrap().video(packet, || h264.output_type().map(Com).map_err(|e| e.to_string()));
+                        inner.output.lock().unwrap().video(packet, || video.output_type().map(Com).map_err(|e| e.to_string()));
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -669,11 +700,11 @@ fn encode_video(inner: &Inner, h264: Com<H264>) {
                 let gop_due = last_keyframe_push_pts.is_none_or(|last| pts - last >= gop_ticks);
                 let requested = inner.output.lock().unwrap().take_keyframe_request();
                 if gop_due || requested {
-                    h264.force_keyframe();
+                    video.force_keyframe();
                     last_keyframe_push_pts = Some(pts);
                 }
                 let texture = &inner.textures[slot].0;
-                if let Err(e) = h264.push(texture, pts, duration) {
+                if let Err(e) = video.push(texture, pts, duration) {
                     inner.record_error(e.to_string());
                     return;
                 }
@@ -685,7 +716,7 @@ fn encode_video(inner: &Inner, h264: Com<H264>) {
             }
             FrameAction::Stop => {
                 draining = true;
-                if h264.drain().is_err() {
+                if video.drain().is_err() {
                     return;
                 }
             }

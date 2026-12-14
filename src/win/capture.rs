@@ -109,6 +109,10 @@ pub struct Shared {
     pub outputs: Arc<Mutex<Outputs>>,
     /// Capture size and encoded size, known once the encoder exists.
     pub sizes: Mutex<Option<(Size, Size)>>,
+    /// Actual codec opened on the capture GPU (differs from configured codec on fallback).
+    pub active_codec: Mutex<Option<crate::config::VideoCodec>>,
+    /// Warning emitted when a configured codec falls back to H.264 on first frame.
+    pub fallback_notice: Mutex<Option<String>>,
     on_end: Option<WakeCallback>,
 }
 
@@ -121,6 +125,8 @@ impl Shared {
             encoder: Mutex::new(None),
             outputs: Arc::default(),
             sizes: Mutex::new(None),
+            active_codec: Mutex::new(None),
+            fallback_notice: Mutex::new(None),
             on_end,
         }
     }
@@ -461,16 +467,17 @@ impl Sink {
                 let input = if is_region { area } else { crate::config::canvas_size(rec.stretch_16_9, area) };
                 let output = rec.resolution.apply(input);
                 let fps = self.flags.fps;
-                let created = Encoder::new(
+                let mut created = Encoder::new(
                     device,
                     EncoderSettings {
                         area,
                         input,
                         output,
                         fps,
-                        bitrate: rec.quality.bitrate(output.0, output.1, fps),
+                        codec: rec.codec,
+                        quality: rec.quality,
                         gop_seconds: rec.keyframe_interval,
-                        audio: rec.audio,
+                        audio_tracks: rec.audio_tracks,
                         stretch_16_9: rec.stretch_16_9,
                         cfr: self.flags.cfr,
                         game_priority: self.flags.game_priority,
@@ -480,6 +487,15 @@ impl Sink {
                     shared.outputs.clone(),
                     shared.on_end.clone(),
                 )?;
+                let active_codec = created.active_codec();
+                let notice = created.take_fallback_notice();
+                *shared.active_codec.lock().unwrap() = Some(active_codec);
+                if let Some(msg) = notice {
+                    *shared.fallback_notice.lock().unwrap() = Some(msg);
+                    if let Some(cb) = &shared.on_end {
+                        cb();
+                    }
+                }
                 *shared.encoder.lock().unwrap() = Some(created);
                 *shared.sizes.lock().unwrap() = Some((input, output));
             }
