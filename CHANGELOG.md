@@ -2,6 +2,16 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Hardware HEVC and AV1 video encoding via Media Foundation with GPU availability detection and automatic H.264 fallback
+- Custom VBR bitrate (`{"bitrate_kbps": ...}`) and constant-quality CQP (`{"cqp": ...}`) modes alongside Low, Medium, and High presets
+- Multi-track MP4 audio routing (`mixed`, `separate`, and `mixed_and_separate`) driven from the single mixer thread
+- Tray submenus for Codec, Quality, and Audio settings with live reload support
+- Extended `--selftest` flags for `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `mic`, `separate`, `both`, and `noaudio`
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
