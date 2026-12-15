@@ -12,12 +12,12 @@ use super::widgets::{
     measure_setting_card_height, rect,
 };
 use crate::config::{
-    AudioTracks, Config, GameCaptureMode, OpenGlCaptureMode, Quality, Resolution, SourceTarget,
-    VideoCodec,
+    AudioTracks, Config, EncoderBackend, EncoderPreset, GameCaptureMode, GpuPreference,
+    OpenGlCaptureMode, Quality, Resolution, SourceTarget, VideoCodec,
 };
 use crate::platform::audio::AudioDeviceInfo;
 use crate::platform::capture::{MonitorInfo, WindowInfo};
-use crate::platform::encoder::CodecSupport;
+use crate::platform::encoder::EncoderProbeReport;
 use crate::platform::hook::DetectedGamesReport;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,9 @@ pub enum SettingItem {
     Resolution,
     Fps,
     Codec,
+    EncoderBackend,
+    EncoderPreset,
+    EncoderGpu,
     Quality,
     KeyframeInterval,
     Cfr,
@@ -50,7 +53,6 @@ pub enum SettingItem {
     GameCaptureSmallWindows,
     GameCaptureApps,
     OpenGlMode,
-    IntelFastEncode,
     GamePriority,
     Hotkeys,
 }
@@ -64,13 +66,20 @@ impl SettingItem {
             | Self::FlashHud
             | Self::ToastNotifications => NavTab::General,
             Self::SourcePicker | Self::RegionPicker | Self::Cursor | Self::Stretch169 => NavTab::Source,
-            Self::Resolution | Self::Fps | Self::Codec | Self::Quality | Self::KeyframeInterval | Self::Cfr => NavTab::Video,
+            Self::Resolution
+            | Self::Fps
+            | Self::Codec
+            | Self::EncoderBackend
+            | Self::EncoderPreset
+            | Self::EncoderGpu
+            | Self::Quality
+            | Self::KeyframeInterval
+            | Self::Cfr => NavTab::Video,
             Self::SystemAudio | Self::Microphone | Self::AudioTracks => NavTab::Audio,
             Self::GameCaptureMode
             | Self::GameCaptureSmallWindows
             | Self::GameCaptureApps
             | Self::OpenGlMode
-            | Self::IntelFastEncode
             | Self::GamePriority => NavTab::GameCapture,
             Self::Hotkeys => NavTab::Hotkeys,
         }
@@ -90,6 +99,9 @@ impl SettingItem {
             Self::Resolution => "resolution 1080p 1440p 720p native scale height",
             Self::Fps => "fps frame rate frames per second 60 120 144 240",
             Self::Codec => "codec h264 h.264 hevc h265 av1 encoder",
+            Self::EncoderBackend => "encoder backend nvidia nvenc amd amf intel quicksync vdenc fixed function fast encode qsv onevpl media foundation mf intel_fast_encode encoder_backend",
+            Self::EncoderPreset => "encoder preset speed quality fast balanced encoder_preset",
+            Self::EncoderGpu => "gpu adapter display dedicated multi gpu routing encoder_gpu",
             Self::Quality => "quality low medium high cqp bitrate kbps clarity sharpness size",
             Self::KeyframeInterval => "keyframe interval gop seek scrubbing keyframe_interval",
             Self::Cfr => "cfr constant frame rate variable vfr sync editor",
@@ -100,49 +112,58 @@ impl SettingItem {
             Self::GameCaptureSmallWindows => "small windows floating f11 aspect game_capture_small_windows",
             Self::GameCaptureApps => "allowed games safe list allowlist executables javaw minecraft game_capture_apps",
             Self::OpenGlMode => "opengl transfer fast gpu compatible pbo interop opengl_capture_mode",
-            Self::IntelFastEncode => "intel quicksync vdenc fixed function fast encode intel_fast_encode",
             Self::GamePriority => "game priority cpu gpu scheduling preemption game_priority",
             Self::Hotkeys => "hotkeys shortcuts keybinds save_replay record pause replay",
         }
     }
 }
 
-const ALL_ITEMS: [SettingItem; 25] = [
+const GENERAL_ITEMS: [SettingItem; 5] = [
     SettingItem::OutputFolder,
     SettingItem::AutoReplay,
     SettingItem::ReplaySeconds,
     SettingItem::FlashHud,
     SettingItem::ToastNotifications,
+];
+const SOURCE_ITEMS: [SettingItem; 4] = [
     SettingItem::SourcePicker,
     SettingItem::RegionPicker,
     SettingItem::Cursor,
     SettingItem::Stretch169,
+];
+const VIDEO_ITEMS: [SettingItem; 9] = [
     SettingItem::Resolution,
     SettingItem::Fps,
     SettingItem::Codec,
+    SettingItem::EncoderBackend,
+    SettingItem::EncoderPreset,
+    SettingItem::EncoderGpu,
     SettingItem::Quality,
     SettingItem::KeyframeInterval,
     SettingItem::Cfr,
+];
+const AUDIO_ITEMS: [SettingItem; 3] = [
     SettingItem::SystemAudio,
     SettingItem::Microphone,
     SettingItem::AudioTracks,
+];
+const GAME_CAPTURE_ITEMS: [SettingItem; 5] = [
     SettingItem::GameCaptureMode,
     SettingItem::GameCaptureSmallWindows,
     SettingItem::GameCaptureApps,
     SettingItem::OpenGlMode,
-    SettingItem::IntelFastEncode,
     SettingItem::GamePriority,
-    SettingItem::Hotkeys,
 ];
+const HOTKEYS_ITEMS: [SettingItem; 1] = [SettingItem::Hotkeys];
 
 pub fn items_for_tab(tab: NavTab) -> &'static [SettingItem] {
     match tab {
-        NavTab::General => &ALL_ITEMS[0..5],
-        NavTab::Source => &ALL_ITEMS[5..9],
-        NavTab::Video => &ALL_ITEMS[9..15],
-        NavTab::Audio => &ALL_ITEMS[15..18],
-        NavTab::GameCapture => &ALL_ITEMS[18..24],
-        NavTab::Hotkeys => &ALL_ITEMS[24..25],
+        NavTab::General => &GENERAL_ITEMS,
+        NavTab::Source => &SOURCE_ITEMS,
+        NavTab::Video => &VIDEO_ITEMS,
+        NavTab::Audio => &AUDIO_ITEMS,
+        NavTab::GameCapture => &GAME_CAPTURE_ITEMS,
+        NavTab::Hotkeys => &HOTKEYS_ITEMS,
     }
 }
 
@@ -152,19 +173,27 @@ pub fn search_items(query: &str) -> Vec<SettingItem> {
         return Vec::new();
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    ALL_ITEMS
-        .iter()
-        .copied()
-        .filter(|item| {
-            let hay = item.search_haystack();
-            words.iter().all(|w| hay.contains(w))
-        })
-        .collect()
+    [
+        GENERAL_ITEMS.as_slice(),
+        SOURCE_ITEMS.as_slice(),
+        VIDEO_ITEMS.as_slice(),
+        AUDIO_ITEMS.as_slice(),
+        GAME_CAPTURE_ITEMS.as_slice(),
+        HOTKEYS_ITEMS.as_slice(),
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+    .filter(|item| {
+        let hay = item.search_haystack();
+        words.iter().all(|w| hay.contains(w))
+    })
+    .collect()
 }
 
 pub struct PageView<'a> {
     pub config: &'a Config,
-    pub codec_support: CodecSupport,
+    pub probe_report: &'a EncoderProbeReport,
     pub recording_locked: bool,
     pub active_tab: NavTab,
     pub source_mode: SourceTabMode,
@@ -690,8 +719,85 @@ fn draw_setting_item(
                 r, p, rect(card.right - 230.0, card.top + (h - 30.0) * 0.5, 214.0, 30.0),
                 &[
                     ("H.264", v.config.codec == VideoCodec::H264, true, UiAction::SetCodec(VideoCodec::H264)),
-                    ("HEVC", v.config.codec == VideoCodec::HEVC, v.codec_support.hevc, UiAction::SetCodec(VideoCodec::HEVC)),
-                    ("AV1", v.config.codec == VideoCodec::AV1, v.codec_support.av1, UiAction::SetCodec(VideoCodec::AV1)),
+                    ("HEVC", v.config.codec == VideoCodec::HEVC, v.probe_report.codecs.hevc, UiAction::SetCodec(VideoCodec::HEVC)),
+                    ("AV1", v.config.codec == VideoCodec::AV1, v.probe_report.codecs.av1, UiAction::SetCodec(VideoCodec::AV1)),
+                ],
+                unlocked, v.hovered_id, hits, next_id,
+            );
+            h
+        }
+        SettingItem::EncoderBackend => {
+            let desc = if v.probe_report.ready {
+                format!("Detected {} ({})", v.probe_report.active_adapter_name, v.probe_report.active_backend.label())
+            } else {
+                String::from("Detecting graphics hardware and hardware encoders...")
+            };
+            let stacked = w < 520.0;
+            let text_h = measure_setting_card_height(r, w, "Encoder Backend", &desc, if stacked { 0.0 } else { 294.0 });
+            let h = text_h + if stacked { 38.0 } else { 0.0 };
+            let card = rect(x, y, w, h);
+            draw_card_frame(r, p, card, false, false);
+            draw_setting_card_text(r, p, card, "Encoder Backend", &desc, if stacked { 0.0 } else { 294.0 }, unlocked);
+            let pills_r = if stacked {
+                rect(card.left + 16.0, card.top + text_h - 4.0, (w - 32.0).min(300.0), 30.0)
+            } else {
+                rect(card.right - 284.0, card.top + (text_h - 30.0) * 0.5, 268.0, 30.0)
+            };
+            let nv_ok = !v.probe_report.ready || v.probe_report.has_nvidia || v.config.encoder_backend == EncoderBackend::Nvenc;
+            let amf_ok = !v.probe_report.ready || v.probe_report.has_amd || v.config.encoder_backend == EncoderBackend::Amf;
+            let qsv_ok = !v.probe_report.ready || v.probe_report.has_intel || v.config.encoder_backend == EncoderBackend::Qsv;
+            draw_pill_row(
+                r, p, pills_r,
+                &[
+                    ("Auto", v.config.encoder_backend == EncoderBackend::Auto, true, UiAction::SetEncoderBackend(EncoderBackend::Auto)),
+                    ("NVENC", v.config.encoder_backend == EncoderBackend::Nvenc, nv_ok, UiAction::SetEncoderBackend(EncoderBackend::Nvenc)),
+                    ("AMF", v.config.encoder_backend == EncoderBackend::Amf, amf_ok, UiAction::SetEncoderBackend(EncoderBackend::Amf)),
+                    ("QSV", v.config.encoder_backend == EncoderBackend::Qsv, qsv_ok, UiAction::SetEncoderBackend(EncoderBackend::Qsv)),
+                    ("MF", v.config.encoder_backend == EncoderBackend::Mf, true, UiAction::SetEncoderBackend(EncoderBackend::Mf)),
+                ],
+                unlocked, v.hovered_id, hits, next_id,
+            );
+            h
+        }
+        SettingItem::EncoderPreset => {
+            let desc = "Balances encoding speed against compression detail. Balanced fits most live recordings.";
+            let h = measure_setting_card_height(r, w, "Encoder Preset", desc, 240.0);
+            let card = rect(x, y, w, h);
+            draw_card_frame(r, p, card, false, false);
+            draw_setting_card_text(r, p, card, "Encoder Preset", desc, 240.0, unlocked);
+            draw_pill_row(
+                r, p, rect(card.right - 230.0, card.top + (h - 30.0) * 0.5, 214.0, 30.0),
+                &[
+                    ("Fast", v.config.encoder_preset == EncoderPreset::Fast, true, UiAction::SetEncoderPreset(EncoderPreset::Fast)),
+                    ("Balanced", v.config.encoder_preset == EncoderPreset::Balanced, true, UiAction::SetEncoderPreset(EncoderPreset::Balanced)),
+                    ("Quality", v.config.encoder_preset == EncoderPreset::Quality, true, UiAction::SetEncoderPreset(EncoderPreset::Quality)),
+                ],
+                unlocked, v.hovered_id, hits, next_id,
+            );
+            h
+        }
+        SettingItem::EncoderGpu => {
+            let desc = if !v.probe_report.ready {
+                String::from("Routes encoding to the capture GPU or a dedicated GPU on multi-GPU systems.")
+            } else if v.probe_report.has_multi_gpu {
+                match &v.probe_report.dedicated_adapter_name {
+                    Some(name) => format!("Dedicated GPU available ({name}). Auto stays zero-copy unless needed."),
+                    None => String::from("Multi-GPU detected. Auto keeps encoding zero-copy on the capture GPU."),
+                }
+            } else {
+                String::from("Single GPU detected, zero-copy encoding always runs on the primary adapter.")
+            };
+            let h = measure_setting_card_height(r, w, "GPU Routing", &desc, 240.0);
+            let card = rect(x, y, w, h);
+            draw_card_frame(r, p, card, false, false);
+            draw_setting_card_text(r, p, card, "GPU Routing", &desc, 240.0, unlocked);
+            let multi_ok = !v.probe_report.ready || v.probe_report.has_multi_gpu;
+            draw_pill_row(
+                r, p, rect(card.right - 230.0, card.top + (h - 30.0) * 0.5, 214.0, 30.0),
+                &[
+                    ("Auto", v.config.encoder_gpu == GpuPreference::Auto, true, UiAction::SetEncoderGpu(GpuPreference::Auto)),
+                    ("Display", v.config.encoder_gpu == GpuPreference::Display, multi_ok || v.config.encoder_gpu == GpuPreference::Display, UiAction::SetEncoderGpu(GpuPreference::Display)),
+                    ("Dedicated", v.config.encoder_gpu == GpuPreference::Dedicated, multi_ok || v.config.encoder_gpu == GpuPreference::Dedicated, UiAction::SetEncoderGpu(GpuPreference::Dedicated)),
                 ],
                 unlocked, v.hovered_id, hits, next_id,
             );
@@ -1021,12 +1127,6 @@ fn draw_setting_item(
             );
             h
         }
-        SettingItem::IntelFastEncode => draw_toggle_card(
-            r, p, x, y, w,
-            "Intel QuickSync VDEnc",
-            "Runs QuickSync H.264 on Intel fixed-function hardware instead of 3D shader cores.",
-            v.config.intel_fast_encode, unlocked, UiAction::ToggleIntelFastEncode, v.hovered_id, v.toggle_anim, hits, next_id,
-        ),
         SettingItem::GamePriority => draw_toggle_card(
             r, p, x, y, w,
             "Game Priority",
@@ -1315,5 +1415,9 @@ mod tests {
         assert!(search_items("crop").contains(&SettingItem::RegionPicker));
         assert!(search_items("wasapi").contains(&SettingItem::SystemAudio));
         assert!(search_items("hotkey").contains(&SettingItem::Hotkeys));
+        assert!(search_items("intel_fast_encode").contains(&SettingItem::EncoderBackend));
+        assert!(search_items("nvenc").contains(&SettingItem::EncoderBackend));
+        assert!(search_items("encoder_preset").contains(&SettingItem::EncoderPreset));
+        assert!(search_items("encoder_gpu").contains(&SettingItem::EncoderGpu));
     }
 }

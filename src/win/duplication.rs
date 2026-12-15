@@ -10,18 +10,20 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, HMODULE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
-    IDXGIOutputDuplication,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -30,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Interface;
 
 use super::cursor::CursorSample;
+use crate::config::{EncoderBackend, GpuPreference, VideoCodec};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -179,6 +182,131 @@ pub fn device_for(monitor: isize) -> windows::core::Result<(ID3D11Device, ID3D11
     create_device(&adapter)
 }
 
+/// Returns the DXGI adapter LUID backing `device`.
+pub fn adapter_luid(device: &ID3D11Device) -> windows::core::Result<LUID> {
+    unsafe { Ok(device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.AdapterLuid) }
+}
+
+/// Opens a multithread-safe D3D11 device + immediate context on the adapter matching `luid`.
+pub fn device_for_luid(luid: LUID) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    for i in 0..16u32 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if desc.AdapterLuid == luid {
+            let (device, context) = create_device(&adapter)?;
+            if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                let _ = unsafe { mt.SetMultithreadProtected(true) };
+            }
+            return Ok((device, context));
+        }
+    }
+    Err(windows::core::Error::new(DXGI_ERROR_NOT_FOUND, "adapter LUID not found"))
+}
+
+#[allow(dead_code)]
+pub struct DxgiAdapterInfo {
+    pub adapter: IDXGIAdapter1,
+    pub luid: LUID,
+    pub vendor_id: u32,
+    pub dedicated_vram: usize,
+    pub is_display: bool,
+    pub name: String,
+}
+
+/// Enumerates all non-software DXGI hardware adapters on this system.
+pub fn enumerate_hardware_adapters() -> windows::core::Result<Vec<DxgiAdapterInfo>> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let mut out = Vec::new();
+    for i in 0..16u32 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+            continue;
+        }
+        let is_display = unsafe { adapter.EnumOutputs(0) }.is_ok();
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        out.push(DxgiAdapterInfo {
+            adapter,
+            luid: desc.AdapterLuid,
+            vendor_id: desc.VendorId,
+            dedicated_vram: desc.DedicatedVideoMemory,
+            is_display,
+            name,
+        });
+    }
+    Ok(out)
+}
+
+/// Selects the D3D11 encode device according to `gpu`, `backend`, `codec`, and optional display LUID,
+/// falling back to `capture_device` if the same GPU matches or opening the target GPU fails.
+pub fn select_encode_device(
+    capture_device: &ID3D11Device,
+    display_luid: Option<LUID>,
+    is_window_capture: bool,
+    gpu: GpuPreference,
+    backend: EncoderBackend,
+    codec: VideoCodec,
+    qsv_low_power: bool,
+) -> ID3D11Device {
+    let Ok(capture_luid) = adapter_luid(capture_device) else {
+        return capture_device.clone();
+    };
+    let target_luid = if let Some(resolved) =
+        super::mf::resolve_encode_adapter_luid(capture_luid, display_luid, is_window_capture, backend, gpu, codec, qsv_low_power)
+    {
+        resolved
+    } else if let Ok(adapters) = enumerate_hardware_adapters() {
+        let base_luid = if is_window_capture { capture_luid } else { display_luid.unwrap_or(capture_luid) };
+        let dedicated = adapters
+            .iter()
+            .filter(|a| matches!(a.vendor_id, 0x10DE | 0x1002) && a.dedicated_vram > 0)
+            .max_by_key(|a| a.dedicated_vram)
+            .or_else(|| adapters.iter().filter(|a| !a.is_display && a.dedicated_vram > 0).max_by_key(|a| a.dedicated_vram));
+        let base_vendor = adapters.iter().find(|a| a.luid == base_luid).map(|a| a.vendor_id);
+        match gpu {
+            GpuPreference::Display => display_luid.unwrap_or(capture_luid),
+            GpuPreference::Dedicated => dedicated.map_or(capture_luid, |d| d.luid),
+            GpuPreference::Auto => {
+                let want_nvidia = backend == EncoderBackend::Nvenc && base_vendor != Some(0x10DE);
+                let want_amd = backend == EncoderBackend::Amf && base_vendor != Some(0x1002);
+                let want_qsv = backend == EncoderBackend::Qsv && base_vendor != Some(0x8086);
+                if want_nvidia {
+                    adapters.iter().find(|a| a.vendor_id == 0x10DE).map_or(base_luid, |a| a.luid)
+                } else if want_amd {
+                    adapters.iter().find(|a| a.vendor_id == 0x1002).map_or(base_luid, |a| a.luid)
+                } else if want_qsv {
+                    adapters.iter().find(|a| a.vendor_id == 0x8086).map_or(base_luid, |a| a.luid)
+                } else {
+                    base_luid
+                }
+            }
+        }
+    } else {
+        match gpu {
+            GpuPreference::Display => display_luid.unwrap_or(capture_luid),
+            GpuPreference::Auto if !is_window_capture => display_luid.unwrap_or(capture_luid),
+            _ => capture_luid,
+        }
+    };
+
+    if target_luid == capture_luid {
+        return capture_device.clone();
+    }
+    device_for_luid(target_luid)
+        .map(|(dev, _)| dev)
+        .unwrap_or_else(|_| capture_device.clone())
+}
+
 /// The graphics card `monitor` is connected to, its output there and that output's description.
 fn find(monitor: HMONITOR) -> windows::core::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)> {
     unsafe {
@@ -200,11 +328,48 @@ fn find(monitor: HMONITOR) -> windows::core::Result<(IDXGIAdapter1, IDXGIOutput,
 }
 
 fn create_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    for extra in [D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Default::default()] {
+        let (mut device, mut context) = (None, None);
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | extra;
+        if unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .is_ok()
+        {
+            return Ok((
+                device.expect("D3D11CreateDevice returned no device"),
+                context.expect("D3D11CreateDevice returned no context"),
+            ));
+        }
+    }
     let (mut device, mut context) = (None, None);
     unsafe {
-        D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
     }
-    Ok((device.expect("D3D11CreateDevice returned no device"), context.expect("D3D11CreateDevice returned no context")))
+    Ok((
+        device.expect("D3D11CreateDevice returned no device"),
+        context.expect("D3D11CreateDevice returned no context"),
+    ))
 }
 
 /// Hands on new pictures until `stop` or until `keep` says no, at most `fps` a second.

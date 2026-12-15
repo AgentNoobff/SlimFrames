@@ -139,6 +139,7 @@ impl ControlSession {
         self.ctrl().generation.load(Ordering::Acquire).saturating_add(1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_topology(
         &self,
         generation: u32,
@@ -148,6 +149,7 @@ impl ControlSession {
         height: u32,
         dxgi_format: u32,
         flip_y: bool,
+        adapter_luid: (u32, i32),
         handles: &[u64; RING_SLOTS],
     ) -> u32 {
         let ctrl = self.ctrl();
@@ -161,6 +163,8 @@ impl ControlSession {
         ctrl.height.store(height, Ordering::Relaxed);
         ctrl.dxgi_format.store(dxgi_format, Ordering::Relaxed);
         ctrl.flip_y.store(u32::from(flip_y), Ordering::Relaxed);
+        ctrl.adapter_luid_low.store(adapter_luid.0, Ordering::Relaxed);
+        ctrl.adapter_luid_high.store(adapter_luid.1, Ordering::Relaxed);
         ctrl.generation.store(generation, Ordering::Release);
         generation
     }

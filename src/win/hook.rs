@@ -14,7 +14,7 @@ use hook_ipc::{
     boot_name, ctrl_name, frame_event_name, guard_name, shm_name, shm_slot_bytes,
     shm_total_bytes, to_wide_null, wake_name,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LUID, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC,
     D3D11_QUERY_EVENT, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
@@ -1021,6 +1021,9 @@ pub struct HookConnection {
     upload_tex: Option<ID3D11Texture2D>,
     queries: [Option<ID3D11Query>; RING_SLOTS],
     in_flight: [Option<Instant>; RING_SLOTS],
+    capture_luid: LUID,
+    active_luid: LUID,
+    hook_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
     pointer: Pointer,
 }
 
@@ -1082,13 +1085,8 @@ impl HookConnection {
             }
         }
 
-        let q_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
-        let mut queries: [Option<ID3D11Query>; RING_SLOTS] = Default::default();
-        for q_slot in &mut queries {
-            let mut q = None;
-            unsafe { device.CreateQuery(&q_desc, Some(&mut q)) }.map_err(|e| e.to_string())?;
-            *q_slot = q;
-        }
+        let queries = Self::create_queries(device)?;
+        let capture_luid = super::duplication::adapter_luid(device).unwrap_or_default();
 
         Ok(Self {
             pid,
@@ -1109,8 +1107,30 @@ impl HookConnection {
             upload_tex: None,
             queries,
             in_flight: [None; RING_SLOTS],
+            capture_luid,
+            active_luid: capture_luid,
+            hook_device: None,
             pointer: Pointer::default(),
         })
+    }
+
+    fn create_queries(device: &ID3D11Device) -> Result<[Option<ID3D11Query>; RING_SLOTS], String> {
+        let q_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let mut queries: [Option<ID3D11Query>; RING_SLOTS] = Default::default();
+        for q_slot in &mut queries {
+            let mut q = None;
+            unsafe { device.CreateQuery(&q_desc, Some(&mut q)) }.map_err(|e| e.to_string())?;
+            *q_slot = q;
+        }
+        Ok(queries)
+    }
+
+    fn active_context<'a>(&'a self, capture_context: &'a ID3D11DeviceContext) -> &'a ID3D11DeviceContext {
+        self.hook_device.as_ref().map_or(capture_context, |(_, c)| c)
+    }
+
+    fn active_device<'a>(&'a self, capture_device: &'a ID3D11Device) -> &'a ID3D11Device {
+        self.hook_device.as_ref().map_or(capture_device, |(d, _)| d)
     }
 
     pub fn api_and_swaps(&self) -> (HookApi, u64) {
@@ -1141,12 +1161,13 @@ impl HookConnection {
         unsafe { &*self.ctrl.view.cast::<HookControlBlock>() }
     }
 
-    fn release_completed_slots(&mut self, context: &ID3D11DeviceContext, force_drain: bool) {
+    fn release_completed_slots(&mut self, capture_context: &ID3D11DeviceContext, force_drain: bool) {
+        let context = self.hook_device.as_ref().map_or(capture_context, |(_, c)| c).clone();
         for slot in 0..RING_SLOTS {
             let Some(started) = self.in_flight[slot] else { continue };
             let Some(query) = self.queries[slot].as_ref() else { continue };
             let need_flush = force_drain || started.elapsed() >= Duration::from_millis(12);
-            if unsafe { query_done(context, query, need_flush) } || (force_drain && started.elapsed() >= Duration::from_millis(25)) {
+            if unsafe { query_done(&context, query, need_flush) } || (force_drain && started.elapsed() >= Duration::from_millis(25)) {
                 self.in_flight[slot] = None;
                 self.ctrl().mark_free(slot);
             }
@@ -1171,12 +1192,16 @@ impl HookConnection {
         }
         self.shm = None;
 
-        let (kind, w, h, fmt, flip_y, handles) = {
+        let (kind, w, h, fmt, flip_y, game_luid, handles) = {
             let ctrl = self.ctrl();
             let kind = match ctrl.kind.load(Ordering::Acquire) {
                 1 => FrameKind::DxgiSharedHandle,
                 2 => FrameKind::ShmemBgra,
                 _ => FrameKind::None,
+            };
+            let luid = LUID {
+                LowPart: ctrl.adapter_luid_low.load(Ordering::Acquire),
+                HighPart: ctrl.adapter_luid_high.load(Ordering::Acquire),
             };
             let handles = std::array::from_fn::<_, RING_SLOTS, _>(|i| ctrl.slot_handles[i].load(Ordering::Acquire));
             (
@@ -1185,16 +1210,44 @@ impl HookConnection {
                 ctrl.height.load(Ordering::Acquire),
                 ctrl.dxgi_format.load(Ordering::Acquire),
                 ctrl.flip_y.load(Ordering::Acquire) != 0,
+                luid,
                 handles,
             )
         };
 
+        let want_game_dev = kind == FrameKind::DxgiSharedHandle
+            && (game_luid.LowPart != 0 || game_luid.HighPart != 0)
+            && game_luid != self.capture_luid;
+        if want_game_dev {
+            if self.active_luid != game_luid || self.hook_device.is_none() {
+                match super::duplication::device_for_luid(game_luid) {
+                    Ok((dev, ctx)) => {
+                        self.queries = Self::create_queries(&dev)?;
+                        self.hook_device = Some((dev, ctx));
+                        self.active_luid = game_luid;
+                    }
+                    Err(_) => {
+                        if self.hook_device.is_some() || self.active_luid != self.capture_luid {
+                            self.hook_device = None;
+                            self.queries = Self::create_queries(device)?;
+                            self.active_luid = self.capture_luid;
+                        }
+                    }
+                }
+            }
+        } else if self.hook_device.is_some() || self.active_luid != self.capture_luid {
+            self.hook_device = None;
+            self.queries = Self::create_queries(device)?;
+            self.active_luid = self.capture_luid;
+        }
+
+        let target_device = self.active_device(device).clone();
         match kind {
             FrameKind::DxgiSharedHandle => {
                 for (slot, &raw) in handles.iter().enumerate() {
                     if raw != 0 {
                         let mut tex: Option<ID3D11Texture2D> = None;
-                        unsafe { device.OpenSharedResource(HANDLE(raw as usize as *mut _), &raw mut tex) }
+                        unsafe { target_device.OpenSharedResource(HANDLE(raw as usize as *mut _), &raw mut tex) }
                             .map_err(|e| format!("OpenSharedResource failed: {e}"))?;
                         self.shared_textures[slot] = tex;
                     }
@@ -1220,7 +1273,7 @@ impl HookConnection {
                         MiscFlags: 0,
                     };
                     let mut tex = None;
-                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
+                    unsafe { target_device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
                     self.upload_tex = tex;
                 }
             }
@@ -1241,7 +1294,7 @@ impl HookConnection {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         cursor: bool,
-        mut on_frame: impl FnMut(&ID3D11Texture2D, (u32, u32), Option<CursorSample>, bool, &ID3D11Query) -> Result<bool, String>,
+        mut on_frame: impl FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, (u32, u32), Option<CursorSample>, bool, &ID3D11Query) -> Result<bool, String>,
     ) -> Result<(), String> {
         self.release_completed_slots(context, false);
         self.refresh_topology(device, context)?;
@@ -1252,6 +1305,8 @@ impl HookConnection {
         let Some((slot, _pts)) = self.ctrl().try_acquire_latest_ready() else {
             return Ok(());
         };
+        let active_dev = self.active_device(device).clone();
+        let active_ctx = self.active_context(context).clone();
         let tex_owned: Option<ID3D11Texture2D> = match self.kind {
             FrameKind::DxgiSharedHandle => self.shared_textures[slot].clone(),
             FrameKind::ShmemBgra => {
@@ -1273,7 +1328,7 @@ impl HookConnection {
                     } else {
                         src.as_ptr()
                     };
-                    unsafe { context.UpdateSubresource(upload, 0, None, upload_ptr.cast(), self.width * 4, 0) };
+                    unsafe { active_ctx.UpdateSubresource(upload, 0, None, upload_ptr.cast(), self.width * 4, 0) };
                     Some(upload.clone())
                 } else {
                     None
@@ -1302,7 +1357,7 @@ impl HookConnection {
         };
 
         let query = self.queries[slot].clone().ok_or_else(|| "missing ring query".to_owned())?;
-        match on_frame(&tex, (self.width, self.height), sample, frame_flip_y, &query) {
+        match on_frame(&active_dev, &active_ctx, &tex, (self.width, self.height), sample, frame_flip_y, &query) {
             Ok(true) => {
                 self.in_flight[slot] = Some(Instant::now());
             }

@@ -48,7 +48,7 @@ use windows_capture::window::Window;
 use windows_future::AsyncActionCompletedHandler;
 
 use super::cursor::CursorSample;
-use super::duplication::{Duplication, OnFrame, Screen, device_for};
+use super::duplication::{Duplication, OnFrame, Screen, adapter_luid, device_for, select_encode_device};
 use super::encoder::{Encoder, EncoderSettings, Outputs};
 use super::hook::{self, HookCandidate, HookConnection};
 use crate::capture::{RecordConfig, SessionOptions, Source, SourceId};
@@ -402,12 +402,15 @@ struct Flags {
     fps: u32,
     cfr: bool,
     game_priority: bool,
+    display_luid: Option<windows::Win32::Foundation::LUID>,
+    is_window_capture: bool,
 }
 
 struct Sink {
     flags: Flags,
     region: Option<(u32, u32)>,
     canvas_base: Option<Size>,
+    display_luid: Option<windows::Win32::Foundation::LUID>,
 }
 
 struct Handler(Sink);
@@ -491,7 +494,7 @@ impl Drop for WindowCapture {
 
 type NoDuplication = Option<(isize, Option<Instant>)>;
 
-fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &AtomicBool, started: mpsc::Sender<u32>) -> Result<(), String> {
+fn capture_window(window: HWND, options: &WindowOptions, mut sink: Sink, stop: &AtomicBool, started: mpsc::Sender<u32>) -> Result<(), String> {
     super::sys::init_com();
     let _mm = super::sys::boost_capture_thread(options.game_priority);
     let queue = DispatcherQueueOptions {
@@ -502,7 +505,10 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
     let controller = unsafe { CreateDispatcherQueueController(queue) }.map_err(|e| e.to_string())?;
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
     let (device, context) = match device_for(monitor.0 as isize) {
-        Ok(d) => d,
+        Ok(d) => {
+            sink.display_luid = adapter_luid(&d.0).ok();
+            d
+        }
         Err(_) => create_d3d_device().map_err(|e| e.to_string())?,
     };
     let _ = unsafe { context.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true) };
@@ -808,11 +814,11 @@ fn run_window_hook_loop(
         }
         let events = [conn.frame_event()];
         let _ = unsafe { MsgWaitForMultipleObjectsEx(Some(&events), 12, QS_ALLINPUT, MWMO_ALERTABLE) };
-        if let Err(e) = conn.poll(device, context, cursor, |tex, size, cur, flip_y, q| {
+        if let Err(e) = conn.poll(device, context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q| {
             handler
                 .lock()
                 .0
-                .frame_with_query(device, context, tex, size, cur, flip_y, Some(q))
+                .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q))
                 .map_err(|err| err.to_string())
         }) {
             return Err(e);
@@ -870,7 +876,9 @@ impl MonitorHookCapture {
                     let _ = started.send(Ok(()));
 
                     let base = monitor_bounds(monitor);
-                    let handler = Arc::new(parking_lot::Mutex::new(Handler(Sink::new(flag_cfg, base))));
+                    let mut initial_sink = Sink::new(flag_cfg, base);
+                    initial_sink.display_luid = adapter_luid(&device).ok();
+                    let handler = Arc::new(parking_lot::Mutex::new(Handler(initial_sink)));
                     let mut cached_hooks: HashMap<u32, HookConnection> = HashMap::new();
                     let mut failed_pids: HashMap<u32, Instant> = HashMap::new();
                     let mut preopened_screen = initial_dup;
@@ -912,11 +920,11 @@ impl MonitorHookCapture {
                                         break;
                                     }
                                     let _ = unsafe { WaitForSingleObject(conn.frame_event(), 12) };
-                                    if let Err(e) = conn.poll(&device, &context, cursor, |tex, size, cur, flip_y, q| {
+                                    if let Err(e) = conn.poll(&device, &context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q| {
                                         handler
                                             .lock()
                                             .0
-                                            .frame_with_query(&device, &context, tex, size, cur, flip_y, Some(q))
+                                            .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q))
                                             .map_err(|err| err.to_string())
                                     }) {
                                         err_out = Err(e);
@@ -1018,7 +1026,8 @@ impl Drop for MonitorHookCapture {
 
 impl Sink {
     fn new(flags: Flags, canvas_base: Option<Size>) -> Self {
-        Self { flags, region: None, canvas_base }
+        let display_luid = flags.display_luid;
+        Self { flags, region: None, canvas_base, display_luid }
     }
 
     /// Forwards a captured D3D11 frame texture directly to the hardware encoder.
@@ -1055,8 +1064,17 @@ impl Sink {
                 let input = if is_region { area } else { crate::config::canvas_size(rec.stretch_16_9, area) };
                 let output = rec.resolution.apply(input);
                 let fps = self.flags.fps;
-                let mut created = Encoder::new(
+                let encode_device = select_encode_device(
                     device,
+                    self.display_luid,
+                    self.flags.is_window_capture,
+                    rec.encoder_gpu,
+                    rec.encoder_backend,
+                    rec.codec,
+                    rec.qsv_low_power,
+                );
+                let mut created = Encoder::new(
+                    &encode_device,
                     EncoderSettings {
                         area,
                         input,
@@ -1070,6 +1088,8 @@ impl Sink {
                         cfr: self.flags.cfr,
                         game_priority: self.flags.game_priority,
                         qsv_low_power: rec.qsv_low_power,
+                        backend: rec.encoder_backend,
+                        preset: rec.encoder_preset,
                     },
                     shared.clock.clone(),
                     shared.encoder_ready.clone(),
@@ -1169,7 +1189,9 @@ impl Session {
                 opengl_capture_mode: opts.opengl_capture_mode,
                 interval: update_interval(opts.fps),
             };
-            let capture = WindowCapture::start(window, options, flags(&opts, &shared))?;
+            let mut win_flags = flags(&opts, &shared);
+            win_flags.is_window_capture = true;
+            let capture = WindowCapture::start(window, options, win_flags)?;
             return Ok(Self { control: Some(Control::Window(capture)), shared, _timer: timer });
         }
         let control = match start_with_border(&opts, &shared, DrawBorderSettings::WithoutBorder) {
@@ -1209,6 +1231,8 @@ fn flags(opts: &SessionOptions, shared: &Arc<Shared>) -> Flags {
         fps: opts.fps,
         cfr: opts.cfr,
         game_priority: opts.game_priority,
+        display_luid: None,
+        is_window_capture: false,
     }
 }
 

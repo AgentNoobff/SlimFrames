@@ -70,6 +70,9 @@ pub enum UiAction {
     SetResolution(Resolution),
     SetFpsPreset(u32),
     SetCodec(VideoCodec),
+    SetEncoderBackend(crate::config::EncoderBackend),
+    SetEncoderPreset(crate::config::EncoderPreset),
+    SetEncoderGpu(crate::config::GpuPreference),
     SetQualityMode(QualityModeChoice),
     SetCqpPreset(u32),
     SetKeyframe(u32),
@@ -88,7 +91,6 @@ pub enum UiAction {
     AutoDetectGames,
     DismissGameScan,
     SetOpenGlMode(OpenGlCaptureMode),
-    ToggleIntelFastEncode,
     ToggleGamePriority,
 
     StartHotkeyCapture(HotkeySlot),

@@ -105,6 +105,7 @@ struct Daemon {
     named: HashSet<PathBuf>,
     ui: Option<UiHandle>,
     last_ui_snapshot: Option<SettingsSnapshot>,
+    cached_monitor_handle: Option<isize>,
     hotkey_capture_active: bool,
     timer_running: bool,
     should_exit: bool,
@@ -180,6 +181,7 @@ fn run_inner() -> Result<(), String> {
         .ok()
     };
 
+    let cached_monitor_handle = monitor_handle.or_else(|| resolve_probe_monitor_handle(&config.source));
     let mut daemon = Daemon {
         hwnd,
         wake,
@@ -194,6 +196,7 @@ fn run_inner() -> Result<(), String> {
         named: HashSet::new(),
         ui: None,
         last_ui_snapshot: None,
+        cached_monitor_handle,
         hotkey_capture_active: false,
         timer_running: false,
         should_exit: false,
@@ -311,7 +314,14 @@ impl Daemon {
             TrayCommand::TogglePause => self.handle_action(Action::TogglePause, false),
             TrayCommand::ToggleReplay => self.handle_action(Action::ToggleReplay, false),
             TrayCommand::SetCodec(codec) => {
-                if codec != VideoCodec::H264 && !crate::platform::encoder::codec_support().supports(codec) {
+                let probe = crate::platform::encoder::current_probe_report(
+                    self.cached_monitor_handle,
+                    self.config.encoder_backend,
+                    self.config.encoder_gpu,
+                    codec,
+                    self.config.intel_fast_encode,
+                );
+                if codec != VideoCodec::H264 && !probe.codecs.supports(codec) {
                     self.flash(&format!("{} encoder unavailable on this GPU", codec.label()), false);
                     return;
                 }
@@ -370,6 +380,7 @@ impl Daemon {
             ui.focus();
             return;
         }
+        self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
         let snap = self.settings_snapshot(None);
         let events = self.events.clone();
         let wake = self.wake.clone();
@@ -446,6 +457,9 @@ impl Daemon {
                 if self.config == prev {
                     return;
                 }
+                if self.config.source != prev.source {
+                    self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
+                }
                 let _ = self.config.save();
                 self.config_mtime = config_mtime();
 
@@ -505,13 +519,24 @@ impl Daemon {
         }
     }
 
-    fn settings_snapshot(&self, hotkey_error: Option<String>) -> SettingsSnapshot {
+    fn settings_snapshot_with(&self, probe_report: crate::platform::encoder::EncoderProbeReport, hotkey_error: Option<String>) -> SettingsSnapshot {
         SettingsSnapshot {
             config: self.config.clone(),
-            codec_support: crate::platform::encoder::codec_support(),
+            probe_report,
             recording_locked: self.is_recording(),
             hotkey_error,
         }
+    }
+
+    fn settings_snapshot(&self, hotkey_error: Option<String>) -> SettingsSnapshot {
+        let probe_report = crate::platform::encoder::current_probe_report(
+            self.cached_monitor_handle,
+            self.config.encoder_backend,
+            self.config.encoder_gpu,
+            self.config.codec,
+            self.config.intel_fast_encode,
+        );
+        self.settings_snapshot_with(probe_report, hotkey_error)
     }
 
     fn apply_tray_setting(&mut self, update: impl FnOnce(&mut Config), message: String) {
@@ -523,6 +548,9 @@ impl Daemon {
         update(&mut self.config);
         if self.config == prev {
             return;
+        }
+        if self.config.source != prev.source {
+            self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
         }
         let _ = self.config.save();
         self.config_mtime = config_mtime();
@@ -604,6 +632,9 @@ impl Daemon {
                 audio_tracks: track_count,
                 region: self.config.region,
                 qsv_low_power: self.config.intel_fast_encode,
+                encoder_backend: self.config.encoder_backend,
+                encoder_preset: self.config.encoder_preset,
+                encoder_gpu: self.config.encoder_gpu,
             }),
         };
 
@@ -872,6 +903,7 @@ impl Daemon {
         }
 
         self.config = next;
+        self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
         let failed = self.bind_hotkeys();
         if !failed.is_empty() {
             self.flash(&format!("Hotkey conflict: {}", failed.join(", ")), false);
@@ -920,6 +952,13 @@ impl Daemon {
         let replay = self.is_replaying();
         let paused = self.is_paused();
         let status_text = self.current_status_text();
+        let probe_report = crate::platform::encoder::current_probe_report(
+            self.cached_monitor_handle,
+            self.config.encoder_backend,
+            self.config.encoder_gpu,
+            self.config.codec,
+            self.config.intel_fast_encode,
+        );
 
         self.tray.update(TrayState {
             recording,
@@ -930,7 +969,7 @@ impl Daemon {
             record_hotkey: self.config.hotkeys.record.clone(),
             pause_hotkey: self.config.hotkeys.pause.clone(),
             codec: self.config.codec,
-            codec_support: crate::platform::encoder::codec_support(),
+            codec_support: probe_report.codecs,
             quality: self.config.quality,
             system_audio: self.config.system_audio,
             mic: self.config.mic,
@@ -940,7 +979,7 @@ impl Daemon {
         });
 
         if let Some(ui) = &self.ui {
-            let snap = self.settings_snapshot(None);
+            let snap = self.settings_snapshot_with(probe_report, None);
             if self.last_ui_snapshot.as_ref() != Some(&snap) {
                 ui.sync(snap.clone());
                 self.last_ui_snapshot = Some(snap);
@@ -1100,5 +1139,14 @@ unsafe extern "system" fn daemon_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn resolve_probe_monitor_handle(source: &config::SourceTarget) -> Option<isize> {
+    let monitors = crate::platform::capture::list_monitors();
+    match source {
+        config::SourceTarget::PrimaryMonitor => monitors.first().map(|m| m.hmonitor),
+        config::SourceTarget::Monitor { index } => monitors.get(*index).or_else(|| monitors.first()).map(|m| m.hmonitor),
+        config::SourceTarget::Window { .. } => monitors.first().map(|m| m.hmonitor),
     }
 }

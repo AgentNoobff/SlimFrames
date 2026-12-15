@@ -76,7 +76,7 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 ## Features
 
 - **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, and global hotkeys
-- **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through Intel QuickSync VDEnc or Media Foundation hardware encoders (NVIDIA NVENC, AMD AMF, or H.264 software fallback)
+- **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through native NVIDIA NVENC, AMD AMF, Intel QuickSync or oneVPL VDEnc, or Media Foundation encoders (with automatic H.264 fallback)
 - **Instant replay and on-demand recording** keeps a rolling 30-second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
 - **Game-first priority mode** keeps normal CPU and WDDM GPU scheduling priority by default (`game_priority`) so recording does not starve foreground games
 - **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, separate MP4 audio tracks, and a built-in limiter
@@ -110,7 +110,10 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `cursor` | `true` | Draw the mouse cursor in captures |
 | `cfr` | `false` | Repeat duplicate frames at a constant cadence instead of variable frame rate |
 | `game_priority` | `true` | Keep normal process and GPU priority so games are not preempted |
-| `intel_fast_encode` | `true` | Run H.264 encoding on Intel fixed-function VDEnc hardware instead of 3D shader cores |
+| `intel_fast_encode` | `true` | Legacy alias for enabling Intel QuickSync fixed-function VDEnc in `"auto"` mode |
+| `encoder_backend` | `"auto"` | Encoder engine (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"mf"`) |
+| `encoder_preset` | `"balanced"` | Speed vs quality balance (`"fast"`, `"balanced"`, or `"quality"`) |
+| `encoder_gpu` | `"auto"` | Adapter routing policy (`"auto"`, `"display"`, or `"dedicated"`) |
 | `game_capture` | `"safe_list"` | In-process fast game capture mode (`"safe_list"`, `"all_games"`, or `"off"`) |
 | `game_capture_small_windows` | `true` | Keep fast game capture active with aspect-fit black bars when a game shrinks into a small window |
 | `game_capture_apps` | `["javaw.exe"]` | Executable list allowed for automatic hooking in `"safe_list"` monitor capture mode |
@@ -153,7 +156,7 @@ Choose the codec from the tray **Codec** submenu or in `settings.json`. Options 
 Yes. SlimFrames uses `ID3D11VideoProcessor` for GPU color conversion and scaling alongside Media Foundation hardware H.264 encoders such as Intel QuickSync, keeping 3D shader overhead low on integrated GPUs and quad-core CPUs.
 
 **Does it work with NVIDIA and AMD GPUs too?**
-Yes. Any Direct3D 11 GPU with a Media Foundation hardware H.264 encoder (QuickSync, NVENC, or AMF) is used automatically, falling back to the built-in Windows software H.264 encoder if none is exposed.
+Yes. Direct NVIDIA NVENC (`nvEncodeAPI64.dll`), AMD AMF (`amfrt64.dll`), Intel QuickSync/oneVPL VDEnc, and Media Foundation hardware encoders are detected automatically at startup, with multi-GPU staging support for hybrid laptops and Media Foundation / H.264 fallback.
 
 **Can it record exclusive fullscreen games?**
 Yes. Monitor capture uses DXGI Desktop Duplication, and window capture automatically switches to DXGI Desktop Duplication whenever the target window fills its screen.
@@ -172,7 +175,7 @@ cargo build --release --locked
 
 The release executable is written to `target\release\slimframes.exe`.
 
-To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `mic`, `separate`, `both`, `noaudio`, `nocursor`, `nohook`, `hookall`, `pbo`, `interop`, `nosmallhook`, `window=TEXT`).
+To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `backend=auto|nvenc|amf|qsv|mf`, `preset=fast|balanced|quality`, `gpu=auto|display|dedicated`, `mic`, `separate`, `both`, `noaudio`, `nocursor`, `nohook`, `hookall`, `pbo`, `interop`, `nosmallhook`, `window=TEXT`).
 
 ```powershell
 .\slimframes.exe --selftest 4 .\selftest.mp4 replay

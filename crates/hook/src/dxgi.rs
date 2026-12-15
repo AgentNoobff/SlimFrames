@@ -171,6 +171,7 @@ struct DxgiRing {
     context: ComPtr,
     slots: Vec<ComPtr>,
     handles: [u64; RING_SLOTS],
+    adapter_luid: (u32, i32),
     format: DxgiFormat,
     shared_format: DxgiFormat,
     cursor: usize,
@@ -181,6 +182,7 @@ unsafe impl Send for DxgiRing {}
 impl DxgiRing {
     fn new(swapchain: usize, device: &ComPtr, width: u32, height: u32, format: DxgiFormat, msaa: bool) -> Option<Self> {
         let context = device_immediate_context(device)?;
+        let adapter_luid = crate::com::d3d11_device_adapter_luid(device);
         let shared_format = if msaa { format } else { strip_srgb(format) };
         let mut slots = Vec::with_capacity(RING_SLOTS);
         let mut handles = [0u64; RING_SLOTS];
@@ -189,7 +191,7 @@ impl DxgiRing {
             *h = raw_handle as usize as u64;
             slots.push(tex);
         }
-        Some(Self { swapchain, context, slots, handles, format, shared_format, cursor: 0 })
+        Some(Self { swapchain, context, slots, handles, adapter_luid, format, shared_format, cursor: 0 })
     }
 
     fn capture(&mut self, session: &ControlSession, backbuffer: &ComPtr, msaa: bool, now_ns: u64) -> bool {
@@ -217,6 +219,7 @@ struct D3d12Ring {
     wrapped: Vec<ComPtr>,
     slots: Vec<ComPtr>,
     handles: [u64; RING_SLOTS],
+    adapter_luid: (u32, i32),
     format: DxgiFormat,
     shared_format: DxgiFormat,
     buffer_count: u32,
@@ -267,6 +270,7 @@ impl D3d12Ring {
             *h = raw_handle as usize as u64;
             slots.push(tex);
         }
+        let adapter_luid = crate::com::d3d11_device_adapter_luid(&d3d11_device);
         Some(Self {
             swapchain: swapchain as usize,
             _d3d11_device: d3d11_device,
@@ -275,6 +279,7 @@ impl D3d12Ring {
             wrapped,
             slots,
             handles,
+            adapter_luid,
             format,
             shared_format,
             buffer_count,
@@ -330,6 +335,13 @@ impl CaptureRing {
         match self {
             Self::D3d11(r) => &r.handles,
             Self::D3d12(r) => &r.handles,
+        }
+    }
+
+    fn adapter_luid(&self) -> (u32, i32) {
+        match self {
+            Self::D3d11(r) => r.adapter_luid,
+            Self::D3d12(r) => r.adapter_luid,
         }
     }
 
@@ -563,6 +575,7 @@ fn on_present(swapchain: *mut c_void, flags: u32) {
                 rh,
                 ring.shared_format(),
                 false,
+                ring.adapter_luid(),
                 ring.handles(),
             );
             st.ring = Some(ring);
@@ -583,6 +596,7 @@ fn on_present(swapchain: *mut c_void, flags: u32) {
                     h,
                     ring.shared_format(),
                     false,
+                    ring.adapter_luid(),
                     ring.handles(),
                 );
                 st.ring = Some(ring);
@@ -600,6 +614,7 @@ fn on_present(swapchain: *mut c_void, flags: u32) {
                     h,
                     ring.shared_format(),
                     false,
+                    ring.adapter_luid(),
                     ring.handles(),
                 );
                 st.session_nonce = session.nonce;

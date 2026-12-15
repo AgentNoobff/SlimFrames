@@ -65,6 +65,26 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let separate = args.iter().any(|a| a == "separate");
     let both = args.iter().any(|a| a == "both");
     let qsv_low_power = !args.iter().any(|a| a == "noqsvlp");
+    let encoder_backend = match args.iter().find_map(|a| a.strip_prefix("backend=")) {
+        None | Some("auto") => config::EncoderBackend::Auto,
+        Some("nvenc") => config::EncoderBackend::Nvenc,
+        Some("amf") => config::EncoderBackend::Amf,
+        Some("qsv") => config::EncoderBackend::Qsv,
+        Some("mf") => config::EncoderBackend::Mf,
+        Some(other) => return Err(format!("unknown backend '{other}' (expected auto, nvenc, amf, qsv, or mf)")),
+    };
+    let encoder_preset = match args.iter().find_map(|a| a.strip_prefix("preset=")) {
+        None | Some("balanced") => config::EncoderPreset::Balanced,
+        Some("fast") => config::EncoderPreset::Fast,
+        Some("quality") => config::EncoderPreset::Quality,
+        Some(other) => return Err(format!("unknown preset '{other}' (expected fast, balanced, or quality)")),
+    };
+    let encoder_gpu = match args.iter().find_map(|a| a.strip_prefix("gpu=")) {
+        None | Some("auto") => config::GpuPreference::Auto,
+        Some("display") => config::GpuPreference::Display,
+        Some("dedicated") => config::GpuPreference::Dedicated,
+        Some(other) => return Err(format!("unknown gpu '{other}' (expected auto, display, or dedicated)")),
+    };
     let game_capture = if args.iter().any(|a| a == "nohook") {
         config::GameCaptureMode::Off
     } else if args.iter().any(|a| a == "hookall") {
@@ -127,6 +147,9 @@ fn selftest(args: &[String]) -> Result<(), String> {
                 audio_tracks: tracks.len(),
                 region,
                 qsv_low_power,
+                encoder_backend,
+                encoder_preset,
+                encoder_gpu,
             }),
         },
         None,
@@ -171,6 +194,9 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let encoder = encoder.ok_or_else(|| err.unwrap_or_else(|| "no frames captured".into()))?;
     let (encoded, lagged) = encoder.stats();
     let encoder_name = encoder.name().to_owned();
+    let adapter_name = encoder.adapter_name().to_owned();
+    let active_backend = encoder.active_backend().label();
+    let route_label = encoder.route_label();
     let active_codec = encoder.active_codec();
     encoder.finish().ok_or("nothing was recorded")?.finish()?;
     if let Some(replay) = replay {
@@ -179,7 +205,8 @@ fn selftest(args: &[String]) -> Result<(), String> {
     }
     println!("source: {}", source.label);
     println!("sizes (capture, output): {sizes:?}");
-    println!("codec: {}  encoder: {encoder_name}", active_codec.label());
+    println!("codec: {}  encoder: {encoder_name} ({active_backend})", active_codec.label());
+    println!("gpu: {adapter_name}  route: {route_label}");
     if let Some((api, swaps)) = hook_stats {
         println!("hook: {api}  game_swaps: {swaps}");
     }

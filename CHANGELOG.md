@@ -2,6 +2,17 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- Native NVIDIA NVENC backend (`nvEncodeAPI64.dll`, API 12.0) supporting H.264, HEVC, and AV1 with `Fast`, `Balanced`, and `Quality` presets, AQ, VBR/CQP, and ref-counted texture slot mapping
+- Native AMD AMF backend (`amfrt64.dll`) supporting H.264, HEVC, and AV1 with usage-first configuration, VBR VBAQ/CAQ, per-submission DX11 surface wrapping, and replay-safe keyframe headers
+- Intel oneVPL runtime discovery (`libmfx64-gen.dll` / `libmfx-gen.dll` with `libmfxhw64.dll` fallback) and AV1 LowPower encoding for Arc and Core Ultra GPUs
+- Startup multi-adapter capability probing (`resolve_probe_report`), per-backend failure isolation, and 0 ms in-memory Settings/tray updates
+- Multi-GPU adapter routing (`Auto`, `Display GPU`, `Dedicated GPU`) with same-GPU shared-handle forwarding, a 3-slot pipelined cross-GPU NV12 staging bridge, and game adapter LUID reporting over hook IPC v3
+- Unified Settings cards for `Encoder Backend`, `Encoder Preset`, and `GPU Routing`, plus `--selftest` CLI flags (`backend=`, `preset=`, `gpu=`)
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

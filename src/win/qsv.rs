@@ -1,4 +1,4 @@
-//! Dynamic Intel QuickSync VDEnc encoder backed by the driver's `libmfxhw64.dll`.
+//! Dynamic Intel QuickSync / oneVPL VDEnc encoder backed by `libmfx64-gen.dll` or `libmfxhw64.dll`.
 //! Falls back to Media Foundation whenever Intel hardware or LowPower VDEnc is unavailable.
 
 use std::collections::VecDeque;
@@ -21,16 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P8,
     DXGI_FORMAT_YUY2, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MFCreateMediaType, MFMediaType_Video, MFNominalRange_16_235,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
-    eAVEncH265VProfile_Main_420_8,
-};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LoadLibraryExW,
@@ -42,8 +34,11 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{HSTRING, Interface, PCWSTR, s, w};
 
-use super::mf::VideoEvent;
-use crate::config::{RateControl, VideoCodec};
+use super::mf::{
+    CodecSupport, VideoEvent, build_av1_codec_config_from_obu, build_encoded_video_type,
+    default_mpeg2_profile,
+};
+use crate::config::{EncoderPreset, RateControl, VideoCodec};
 use crate::media::Packet;
 
 const INTEL_VENDOR_ID: u32 = 0x8086;
@@ -74,8 +69,11 @@ const MFX_IMPL_HARDWARE4: i32 = 0x0007;
 const MFX_IMPL_VIA_D3D11: i32 = 0x0300;
 
 const MFX_HANDLE_D3D11_DEVICE: i32 = 3;
+const MFX_ACCEL_MODE_VIA_D3D11: u32 = 0x0300;
 const MFX_IOPATTERN_IN_VIDEO_MEMORY: u16 = 0x01;
+const MFX_CODINGOPTION_UNKNOWN: u16 = 0x00;
 const MFX_CODINGOPTION_ON: u16 = 0x10;
+const MFX_CODINGOPTION_OFF: u16 = 0x20;
 
 const MFX_FOURCC_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
 const MFX_FOURCC_YUY2: u32 = fourcc(b'Y', b'U', b'Y', b'2');
@@ -85,12 +83,15 @@ const MFX_FOURCC_P010: u32 = fourcc(b'P', b'0', b'1', b'0');
 
 const MFX_CODEC_AVC: u32 = fourcc(b'A', b'V', b'C', b' ');
 const MFX_CODEC_HEVC: u32 = fourcc(b'H', b'E', b'V', b'C');
+const MFX_CODEC_AV1: u32 = fourcc(b'A', b'V', b'1', b' ');
 
 const MFX_PROFILE_AVC_HIGH: u16 = 100;
 const MFX_PROFILE_HEVC_MAIN: u16 = 1;
+const MFX_PROFILE_AV1_MAIN: u16 = 1;
 
 const MFX_PICSTRUCT_PROGRESSIVE: u16 = 0x01;
 const MFX_CHROMAFORMAT_YUV420: u16 = 1;
+const MFX_TARGETUSAGE_BEST_QUALITY: u16 = 1;
 const MFX_TARGETUSAGE_BALANCED: u16 = 4;
 const MFX_TARGETUSAGE_BEST_SPEED: u16 = 7;
 const MFX_RATECONTROL_VBR: u16 = 2;
@@ -107,6 +108,7 @@ const MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET: u16 = 0x0020;
 
 const MFX_EXTBUFF_VIDEO_SIGNAL_INFO: u32 = fourcc(b'V', b'S', b'I', b'N');
 const MFX_EXTBUFF_CODING_OPTION_SPSPPS: u32 = fourcc(b'C', b'O', b'S', b'P');
+const MFX_EXTBUFF_AV1_BITSTREAM_PARAM: u32 = fourcc(b'A', b'1', b'B', b'S');
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -433,6 +435,25 @@ struct MfxExtVideoSignalInfo {
     matrix_coefficients: u16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MfxInitializationParam {
+    acceleration_mode: u32,
+    reserved: [u16; 3],
+    num_ext_param: u16,
+    ext_param: *mut *mut MfxExtBuffer,
+    vendor_impl_id: u32,
+    reserved2: [u32; 3],
+}
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct MfxExtAv1BitstreamParam {
+    header: MfxExtBuffer,
+    write_ivf_headers: u16,
+    reserved: [u16; 31],
+}
+
 const _: () = {
     assert!(size_of::<MfxExtBuffer>() == 8);
     assert!(size_of::<MfxInitParam>() == 80);
@@ -527,11 +548,21 @@ const _: () = {
     assert!(offset_of!(MfxExtVideoSignalInfo, video_format) == 8);
     assert!(offset_of!(MfxExtVideoSignalInfo, colour_description_present) == 12);
     assert!(offset_of!(MfxExtVideoSignalInfo, matrix_coefficients) == 18);
+
+    assert!(size_of::<MfxInitializationParam>() == 40);
+    assert!(offset_of!(MfxInitializationParam, acceleration_mode) == 0);
+    assert!(offset_of!(MfxInitializationParam, num_ext_param) == 10);
+    assert!(offset_of!(MfxInitializationParam, ext_param) == 16);
+    assert!(offset_of!(MfxInitializationParam, vendor_impl_id) == 24);
+
+    assert!(size_of::<MfxExtAv1BitstreamParam>() == 72);
+    assert!(offset_of!(MfxExtAv1BitstreamParam, write_ivf_headers) == 8);
 };
 
 type MfxSession = *mut c_void;
 type MfxSyncPoint = *mut c_void;
 
+type FnMfxInitialize = unsafe extern "C" fn(MfxInitializationParam, *mut MfxSession) -> i32;
 type FnMfxInitEx = unsafe extern "C" fn(MfxInitParam, *mut MfxSession) -> i32;
 type FnMfxClose = unsafe extern "C" fn(MfxSession) -> i32;
 type FnMfxSetHandle = unsafe extern "C" fn(MfxSession, i32, *mut c_void) -> i32;
@@ -551,7 +582,8 @@ type FnMfxEncodeClose = unsafe extern "C" fn(MfxSession) -> i32;
 
 struct QsvApi {
     module: HMODULE,
-    init_ex: FnMfxInitEx,
+    initialize: Option<FnMfxInitialize>,
+    init_ex: Option<FnMfxInitEx>,
     close: FnMfxClose,
     set_handle: FnMfxSetHandle,
     set_allocator: FnMfxSetFrameAllocator,
@@ -572,17 +604,6 @@ impl Drop for QsvApi {
 }
 
 impl QsvApi {
-    fn load() -> Result<Self, String> {
-        let mut last = String::from("Intel QuickSync runtime not found");
-        for path in discover_qsv_dlls() {
-            match unsafe { Self::load_path(&path) } {
-                Ok(api) => return Ok(api),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
-    }
-
     unsafe fn load_path(path: &Path) -> Result<Self, String> {
         let wide = HSTRING::from(path.as_os_str());
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
@@ -592,11 +613,22 @@ impl QsvApi {
                 .ok_or_else(|| format!("missing QSV symbol in {}", path.display()))?;
             Ok(NonNull::new(addr as *mut c_void).expect("GetProcAddress returned null"))
         };
+        let opt_sym = |name: windows::core::PCSTR| -> Option<NonNull<c_void>> {
+            unsafe { GetProcAddress(module, name) }.and_then(|addr| NonNull::new(addr as *mut c_void))
+        };
         let loaded = (|| -> Result<Self, String> {
             unsafe {
+                let initialize = opt_sym(s!("MFXInitialize"))
+                    .map(|p| std::mem::transmute::<*mut c_void, FnMfxInitialize>(p.as_ptr()));
+                let init_ex = opt_sym(s!("MFXInitEx"))
+                    .map(|p| std::mem::transmute::<*mut c_void, FnMfxInitEx>(p.as_ptr()));
+                if initialize.is_none() && init_ex.is_none() {
+                    return Err(format!("missing MFXInitialize and MFXInitEx in {}", path.display()));
+                }
                 Ok(Self {
                     module,
-                    init_ex: std::mem::transmute::<*mut c_void, FnMfxInitEx>(sym(s!("MFXInitEx"))?.as_ptr()),
+                    initialize,
+                    init_ex,
                     close: std::mem::transmute::<*mut c_void, FnMfxClose>(sym(s!("MFXClose"))?.as_ptr()),
                     set_handle: std::mem::transmute::<*mut c_void, FnMfxSetHandle>(sym(s!("MFXVideoCORE_SetHandle"))?.as_ptr()),
                     set_allocator: std::mem::transmute::<*mut c_void, FnMfxSetFrameAllocator>(sym(s!("MFXVideoCORE_SetFrameAllocator"))?.as_ptr()),
@@ -616,6 +648,8 @@ impl QsvApi {
     }
 }
 
+const QSV_DLL_NAMES: [&str; 3] = ["libmfx64-gen.dll", "libmfx-gen.dll", "libmfxhw64.dll"];
+
 fn discover_qsv_dlls() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     collect_driver_store_dirs(&mut dirs);
@@ -626,8 +660,8 @@ fn discover_qsv_dlls() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(String::from_utf16_lossy(slice)));
     }
     let mut out = Vec::new();
-    for dir in dirs {
-        for name in ["libmfxhw64.dll", "libmfx64-gen.dll"] {
+    for name in QSV_DLL_NAMES {
+        for dir in &dirs {
             let candidate = dir.join(name);
             if candidate.is_file() && !out.contains(&candidate) {
                 out.push(candidate);
@@ -658,23 +692,27 @@ fn collect_driver_store_dirs(out: &mut Vec<PathBuf>) {
 }
 
 fn collect_dispatch_dirs(out: &mut Vec<PathBuf>) {
-    let dispatch = w!("SOFTWARE\\Intel\\MediaSDK\\Dispatch");
-    let Some(root) = open_hklm_key(dispatch) else { return };
-    for sub in enum_subkeys(root) {
-        let Some(key) = open_subkey(root, &sub) else { continue };
-        for path in read_reg_strings(key, w!("Path")) {
-            let p = PathBuf::from(&path);
-            if p.is_file() {
-                if let Some(parent) = p.parent() {
-                    out.push(parent.to_path_buf());
+    for dispatch in [
+        w!("SOFTWARE\\Intel\\oneVPL\\Dispatch"),
+        w!("SOFTWARE\\Intel\\MediaSDK\\Dispatch"),
+    ] {
+        let Some(root) = open_hklm_key(dispatch) else { continue };
+        for sub in enum_subkeys(root) {
+            let Some(key) = open_subkey(root, &sub) else { continue };
+            for path in read_reg_strings(key, w!("Path")) {
+                let p = PathBuf::from(&path);
+                if p.is_file() {
+                    if let Some(parent) = p.parent() {
+                        out.push(parent.to_path_buf());
+                    }
+                } else {
+                    out.push(p);
                 }
-            } else {
-                out.push(p);
             }
+            let _ = unsafe { RegCloseKey(key) };
         }
-        let _ = unsafe { RegCloseKey(key) };
+        let _ = unsafe { RegCloseKey(root) };
     }
-    let _ = unsafe { RegCloseKey(root) };
 }
 
 fn open_hklm_key(path: PCWSTR) -> Option<HKEY> {
@@ -1024,7 +1062,11 @@ pub struct QsvEncoder {
     draining: bool,
     drain_eof: bool,
     force_keyframe: bool,
-    output_media_type: IMFMediaType,
+    codec: VideoCodec,
+    size: (u32, u32),
+    fps: u32,
+    nominal_bitrate: u32,
+    output_media_type: Option<IMFMediaType>,
     pub name: String,
     _device: ID3D11Device,
 }
@@ -1032,8 +1074,8 @@ pub struct QsvEncoder {
 unsafe impl Send for QsvEncoder {}
 
 impl QsvEncoder {
-    /// Opens an Intel QuickSync LowPower (VDEnc) hardware session on `device`, returning `Err`
-    /// whenever the GPU is not Intel, LowPower VDEnc fails validation, or runtime DLLs are absent.
+    /// Opens an Intel QuickSync / oneVPL LowPower (VDEnc) hardware session on `device`, returning
+    /// `Err` whenever the GPU is not Intel, LowPower VDEnc fails validation, or runtimes are absent.
     pub fn open(
         device: &ID3D11Device,
         codec: VideoCodec,
@@ -1041,23 +1083,36 @@ impl QsvEncoder {
         fps: u32,
         rate_control: RateControl,
         gop_seconds: u32,
-        game_priority: bool,
+        preset: EncoderPreset,
     ) -> Result<Self, String> {
-        let desc = unsafe { device.cast::<IDXGIDevice>().map_err(|e| e.to_string())?.GetAdapter().map_err(|e| e.to_string())?.GetDesc().map_err(|e| e.to_string())? };
+        let adapter = unsafe {
+            device
+                .cast::<IDXGIDevice>()
+                .map_err(|e| e.to_string())?
+                .GetAdapter()
+                .map_err(|e| e.to_string())?
+        };
+        let desc = unsafe { adapter.GetDesc().map_err(|e| e.to_string())? };
         if desc.VendorId != INTEL_VENDOR_ID {
             return Err("not an Intel GPU".into());
         }
         let codec_id = match codec {
             VideoCodec::H264 => MFX_CODEC_AVC,
             VideoCodec::HEVC => MFX_CODEC_HEVC,
-            VideoCodec::AV1 => return Err("QSV VDEnc path targets H.264/HEVC only".into()),
+            VideoCodec::AV1 => MFX_CODEC_AV1,
         };
 
-        let api = QsvApi::load()?;
-        let mt = unsafe { device.GetImmediateContext().map_err(|e| e.to_string())?.cast::<ID3D11Multithread>().map_err(|e| e.to_string())? };
+        let mt = unsafe {
+            device
+                .GetImmediateContext()
+                .map_err(|e| e.to_string())?
+                .cast::<ID3D11Multithread>()
+                .map_err(|e| e.to_string())?
+        };
         let _ = unsafe { mt.SetMultithreadProtected(true) };
 
-        let session = init_session(&api)?;
+        let adapter_index = dxgi_adapter_index(&adapter, desc.AdapterLuid);
+        let (api, session, used_onevpl) = open_api_and_session(device, adapter_index)?;
         let alloc_state = Box::new(AllocatorState::new(device).map_err(|e| e.to_string())?);
         let allocator = Box::new(MfxFrameAllocator {
             reserved: [0; 4],
@@ -1069,6 +1124,15 @@ impl QsvEncoder {
             free: free_cb,
         });
 
+        let nominal_bitrate = match rate_control {
+            RateControl::Vbr { bitrate_bps } => bitrate_bps,
+            RateControl::Cqp { nominal_bitrate_bps, .. } => nominal_bitrate_bps,
+        };
+        let label = if used_onevpl {
+            "Intel oneVPL VDEnc (LowPower)"
+        } else {
+            "Intel QuickSync VDEnc (LowPower)"
+        };
         let mut enc = Self {
             api,
             session,
@@ -1085,15 +1149,15 @@ impl QsvEncoder {
             draining: false,
             drain_eof: false,
             force_keyframe: false,
-            output_media_type: unsafe { MFCreateMediaType().map_err(|e| e.to_string())? },
-            name: String::from("Intel QuickSync VDEnc (LowPower)"),
+            codec,
+            size,
+            fps,
+            nominal_bitrate,
+            output_media_type: None,
+            name: String::from(label),
             _device: device.clone(),
         };
 
-        let sts = unsafe { (enc.api.set_handle)(enc.session, MFX_HANDLE_D3D11_DEVICE, device.as_raw()) };
-        if sts != MFX_ERR_NONE {
-            return Err(format!("MFXVideoCORE_SetHandle failed ({sts})"));
-        }
         let alloc_ptr = (&raw mut *enc._allocator) as *mut MfxFrameAllocator;
         let sts = unsafe { (enc.api.set_allocator)(enc.session, alloc_ptr) };
         if sts != MFX_ERR_NONE {
@@ -1102,7 +1166,7 @@ impl QsvEncoder {
 
         let aligned_w = size.0.next_multiple_of(16) as u16;
         let aligned_h = size.1.next_multiple_of(16) as u16;
-        let mut params = build_params(codec_id, size, (aligned_w, aligned_h), fps, rate_control, gop_seconds, game_priority);
+        let mut params = build_params(codec_id, size, (aligned_w, aligned_h), fps, rate_control, gop_seconds, preset);
         let mut vsi = MfxExtVideoSignalInfo {
             header: MfxExtBuffer {
                 buffer_id: MFX_EXTBUFF_VIDEO_SIGNAL_INFO,
@@ -1115,9 +1179,18 @@ impl QsvEncoder {
             transfer_characteristics: 1,
             matrix_coefficients: 1,
         };
-        let mut ext_init = [(&raw mut vsi).cast::<MfxExtBuffer>()];
+        let mut av1_bs = MfxExtAv1BitstreamParam {
+            header: MfxExtBuffer {
+                buffer_id: MFX_EXTBUFF_AV1_BITSTREAM_PARAM,
+                buffer_sz: size_of::<MfxExtAv1BitstreamParam>() as u32,
+            },
+            write_ivf_headers: MFX_CODINGOPTION_OFF,
+            reserved: [0; 31],
+        };
+        let mut ext_init = [(&raw mut vsi).cast::<MfxExtBuffer>(), (&raw mut av1_bs).cast::<MfxExtBuffer>()];
+        let ext_len = if codec == VideoCodec::AV1 { 2 } else { 1 };
         params.ext_param = ext_init.as_mut_ptr();
-        params.num_ext_param = ext_init.len() as u16;
+        params.num_ext_param = ext_len;
 
         let mut queried = params;
         let sts = unsafe { (enc.api.encode_query)(enc.session, &mut params, &mut queried) };
@@ -1125,7 +1198,7 @@ impl QsvEncoder {
             return Err(format!("QSV LowPower query rejected codec ({sts})"));
         }
         let q_low_power = unsafe { queried.u.mfx.low_power };
-        if q_low_power != MFX_CODINGOPTION_ON {
+        if !low_power_accepted(codec, q_low_power) {
             return Err(format!("QSV query disabled LowPower ({q_low_power})"));
         }
 
@@ -1151,28 +1224,40 @@ impl QsvEncoder {
         };
         let mut actual = params;
         let mut ext_get = [(&raw mut sps_pps).cast::<MfxExtBuffer>()];
-        actual.ext_param = ext_get.as_mut_ptr();
-        actual.num_ext_param = ext_get.len() as u16;
+        if codec != VideoCodec::AV1 {
+            actual.ext_param = ext_get.as_mut_ptr();
+            actual.num_ext_param = ext_get.len() as u16;
+        } else {
+            actual.ext_param = ptr::null_mut();
+            actual.num_ext_param = 0;
+        }
 
         let sts = unsafe { (enc.api.encode_get_param)(enc.session, &mut actual) };
         if sts < MFX_ERR_NONE {
             return Err(format!("MFXVideoENCODE_GetVideoParam failed ({sts})"));
         }
         let actual_low_power = unsafe { actual.u.mfx.low_power };
-        if actual_low_power != MFX_CODINGOPTION_ON {
+        if !low_power_accepted(codec, actual_low_power) {
             return Err(format!("QSV Init fell back from LowPower VDEnc ({actual_low_power})"));
         }
         enc.surface_info = unsafe { actual.u.mfx.frame_info };
 
-        let mut seq_header = Vec::with_capacity(sps_pps.sps_buf_size as usize + sps_pps.pps_buf_size as usize);
-        seq_header.extend_from_slice(&sps_buf[..sps_pps.sps_buf_size as usize]);
-        seq_header.extend_from_slice(&pps_buf[..sps_pps.pps_buf_size as usize]);
-        let nominal_bitrate = match rate_control {
-            RateControl::Vbr { bitrate_bps } => bitrate_bps,
-            RateControl::Cqp { nominal_bitrate_bps, .. } => nominal_bitrate_bps,
-        };
-        enc.output_media_type = build_output_media_type(codec, size, fps, nominal_bitrate, &seq_header)
-            .map_err(|e| e.to_string())?;
+        if codec != VideoCodec::AV1 {
+            let mut seq_header = Vec::with_capacity(sps_pps.sps_buf_size as usize + sps_pps.pps_buf_size as usize);
+            seq_header.extend_from_slice(&sps_buf[..sps_pps.sps_buf_size as usize]);
+            seq_header.extend_from_slice(&pps_buf[..sps_pps.pps_buf_size as usize]);
+            enc.output_media_type = Some(
+                build_encoded_video_type(
+                    codec,
+                    size,
+                    fps,
+                    nominal_bitrate,
+                    Some(default_mpeg2_profile(codec)),
+                    &seq_header,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
 
         let bs_bytes = (size.0 as usize * size.1 as usize * 3 / 2).max(2 * 1024 * 1024);
         for i in 0..ASYNC_DEPTH {
@@ -1180,6 +1265,39 @@ impl QsvEncoder {
             enc.free_tasks.push_back(i);
         }
         Ok(enc)
+    }
+
+    /// Probes Intel QuickSync / oneVPL VDEnc support on `device` across H.264, HEVC, and AV1.
+    pub fn probe_adapter(device: &ID3D11Device) -> Option<CodecSupport> {
+        let desc = unsafe {
+            device
+                .cast::<IDXGIDevice>()
+                .ok()?
+                .GetAdapter()
+                .ok()?
+                .GetDesc()
+                .ok()?
+        };
+        if desc.VendorId != INTEL_VENDOR_ID {
+            return None;
+        }
+        let probe_codec = |codec| {
+            Self::open(
+                device,
+                codec,
+                (640, 360),
+                60,
+                RateControl::Vbr { bitrate_bps: 4_000_000 },
+                2,
+                EncoderPreset::Balanced,
+            )
+            .is_ok()
+        };
+        Some(CodecSupport {
+            h264: probe_codec(VideoCodec::H264),
+            hevc: probe_codec(VideoCodec::HEVC),
+            av1: probe_codec(VideoCodec::AV1),
+        })
     }
 
     /// Binds the converter's 16-aligned NV12 D3D11 textures to QSV surface descriptors.
@@ -1356,9 +1474,28 @@ impl QsvEncoder {
         let start = task.bs.data_offset as usize;
         let len = task.bs.data_length as usize;
         let bytes: Arc<[u8]> = task.buf[start..start + len].into();
-        let key = task.bs.frame_type & MFX_FRAMETYPE_IDR != 0;
+        let key = if self.codec == VideoCodec::AV1 {
+            (task.bs.frame_type & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0
+        } else {
+            (task.bs.frame_type & MFX_FRAMETYPE_IDR) != 0
+        };
         let packet = Packet { data: bytes, time: task.pts, duration: task.duration, key };
         self.free_tasks.push_back(idx);
+        if self.output_media_type.is_none() && self.codec == VideoCodec::AV1 && key {
+            if let Some(av1c) = build_av1_codec_config_from_obu(&packet.data) {
+                self.output_media_type = Some(
+                    build_encoded_video_type(
+                        VideoCodec::AV1,
+                        self.size,
+                        self.fps,
+                        self.nominal_bitrate,
+                        Some(default_mpeg2_profile(VideoCodec::AV1)),
+                        &av1c,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+        }
         Ok(Some(packet))
     }
 
@@ -1405,7 +1542,9 @@ impl QsvEncoder {
     }
 
     pub fn output_type(&self) -> Result<IMFMediaType, String> {
-        Ok(self.output_media_type.clone())
+        self.output_media_type
+            .clone()
+            .ok_or_else(|| String::from("AV1 sequence header not yet produced"))
     }
 
     fn pick_unlocked_surface(&mut self, slot: usize) -> Result<usize, String> {
@@ -1441,16 +1580,98 @@ impl Drop for QsvEncoder {
     }
 }
 
-fn init_session(api: &QsvApi) -> Result<MfxSession, String> {
+fn low_power_accepted(codec: VideoCodec, low_power: u16) -> bool {
+    match codec {
+        VideoCodec::AV1 => low_power == MFX_CODINGOPTION_ON || low_power == MFX_CODINGOPTION_UNKNOWN,
+        VideoCodec::H264 | VideoCodec::HEVC => low_power == MFX_CODINGOPTION_ON,
+    }
+}
+
+fn dxgi_adapter_index(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter, target_luid: windows::Win32::Foundation::LUID) -> Option<usize> {
+    let factory: IDXGIFactory1 = unsafe { adapter.GetParent().ok()? };
+    for index in 0..16u32 {
+        let Ok(cand) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { cand.GetDesc1() }) else {
+            continue;
+        };
+        if desc.AdapterLuid == target_luid {
+            return Some(index as usize);
+        }
+    }
+    None
+}
+
+fn open_api_and_session(
+    device: &ID3D11Device,
+    adapter_index: Option<usize>,
+) -> Result<(QsvApi, MfxSession, bool), String> {
+    let mut last = String::from("Intel QuickSync runtime not found");
+    for path in discover_qsv_dlls() {
+        let api = match unsafe { QsvApi::load_path(&path) } {
+            Ok(api) => api,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        if let Some(initialize) = api.initialize {
+            let mut session: MfxSession = ptr::null_mut();
+            let par = MfxInitializationParam {
+                acceleration_mode: MFX_ACCEL_MODE_VIA_D3D11,
+                ..Default::default()
+            };
+            let sts = unsafe { initialize(par, &mut session) };
+            if sts >= MFX_ERR_NONE && !session.is_null() {
+                let hsts = unsafe { (api.set_handle)(session, MFX_HANDLE_D3D11_DEVICE, device.as_raw()) };
+                if hsts == MFX_ERR_NONE {
+                    return Ok((api, session, true));
+                }
+                let _ = unsafe { (api.close)(session) };
+                if api.init_ex.is_none() {
+                    last = format!("MFXVideoCORE_SetHandle failed ({hsts})");
+                    continue;
+                }
+            } else if api.init_ex.is_none() {
+                last = format!("MFXInitialize failed ({sts})");
+                continue;
+            }
+        }
+        match init_session_ex(&api, adapter_index) {
+            Ok(session) => {
+                let hsts = unsafe { (api.set_handle)(session, MFX_HANDLE_D3D11_DEVICE, device.as_raw()) };
+                if hsts == MFX_ERR_NONE {
+                    return Ok((api, session, false));
+                }
+                let _ = unsafe { (api.close)(session) };
+                last = format!("MFXVideoCORE_SetHandle failed ({hsts})");
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn init_session_ex(api: &QsvApi, adapter_index: Option<usize>) -> Result<MfxSession, String> {
+    let Some(init_ex) = api.init_ex else {
+        return Err("MFXInitEx missing in runtime DLL".into());
+    };
     let mut last_sts = MFX_ERR_UNSUPPORTED;
-    for impl_base in [MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE4, MFX_IMPL_HARDWARE_ANY] {
+    let ordered: [i32; 5] = match adapter_index {
+        Some(1) => [MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE4, MFX_IMPL_HARDWARE_ANY],
+        Some(2) => [MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE4, MFX_IMPL_HARDWARE_ANY],
+        Some(3) => [MFX_IMPL_HARDWARE4, MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE_ANY],
+        _ => [MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE4, MFX_IMPL_HARDWARE_ANY],
+    };
+    for impl_base in ordered {
         let mut session: MfxSession = ptr::null_mut();
         let par = MfxInitParam {
             implementation: impl_base | MFX_IMPL_VIA_D3D11,
             version: MfxVersion { minor: 25, major: 1 },
             ..Default::default()
         };
-        let sts = unsafe { (api.init_ex)(par, &mut session) };
+        let sts = unsafe { init_ex(par, &mut session) };
         if sts >= MFX_ERR_NONE && !session.is_null() {
             return Ok(session);
         }
@@ -1466,12 +1687,22 @@ fn build_params(
     fps: u32,
     rate_control: RateControl,
     gop_seconds: u32,
-    game_priority: bool,
+    preset: EncoderPreset,
 ) -> MfxVideoParam {
     let mut param = MfxVideoParam {
         async_depth: ASYNC_DEPTH as u16,
         io_pattern: MFX_IOPATTERN_IN_VIDEO_MEMORY,
         ..Default::default()
+    };
+    let codec_profile = match codec_id {
+        MFX_CODEC_HEVC => MFX_PROFILE_HEVC_MAIN,
+        MFX_CODEC_AV1 => MFX_PROFILE_AV1_MAIN,
+        _ => MFX_PROFILE_AVC_HIGH,
+    };
+    let target_usage = match preset {
+        EncoderPreset::Fast => MFX_TARGETUSAGE_BEST_SPEED,
+        EncoderPreset::Balanced => MFX_TARGETUSAGE_BALANCED,
+        EncoderPreset::Quality => MFX_TARGETUSAGE_BEST_QUALITY,
     };
     let mut mfx = MfxInfoMfx {
         low_power: MFX_CODINGOPTION_ON,
@@ -1496,11 +1727,11 @@ fn build_params(
             ..Default::default()
         },
         codec_id,
-        codec_profile: if codec_id == MFX_CODEC_HEVC { MFX_PROFILE_HEVC_MAIN } else { MFX_PROFILE_AVC_HIGH },
-        target_usage: if game_priority { MFX_TARGETUSAGE_BEST_SPEED } else { MFX_TARGETUSAGE_BALANCED },
+        codec_profile,
+        target_usage,
         gop_pic_size: (fps * gop_seconds.clamp(1, 2)).min(u16::MAX as u32) as u16,
         gop_ref_dist: 1,
-        num_slice: if codec_id == MFX_CODEC_HEVC { 0 } else { 1 },
+        num_slice: if codec_id == MFX_CODEC_AVC { 1 } else { 0 },
         idr_interval: u16::from(codec_id == MFX_CODEC_HEVC),
         ..Default::default()
     };
@@ -1521,7 +1752,11 @@ fn build_params(
             mfx.initial_delay_or_qpi = buf_kb;
         }
         RateControl::Cqp { qp, .. } => {
-            let q = qp.clamp(1, 51) as u16;
+            let q = if codec_id == MFX_CODEC_AV1 {
+                (((qp.clamp(1, 51) - 1) * 255) / 50).clamp(1, 255) as u16
+            } else {
+                qp.clamp(1, 51) as u16
+            };
             mfx.rate_control_method = MFX_RATECONTROL_CQP;
             mfx.initial_delay_or_qpi = q;
             mfx.target_kbps_or_qpp = q;
@@ -1531,45 +1766,6 @@ fn build_params(
 
     param.u = MfxOrVpp { mfx };
     param
-}
-
-fn build_output_media_type(
-    codec: VideoCodec,
-    size: (u32, u32),
-    fps: u32,
-    bitrate: u32,
-    seq_header: &[u8],
-) -> windows::core::Result<IMFMediaType> {
-    let pack = |h: u32, l: u32| ((h as u64) << 32) | l as u64;
-    unsafe {
-        let subtype = match codec {
-            VideoCodec::H264 => MFVideoFormat_H264,
-            VideoCodec::HEVC => MFVideoFormat_HEVC,
-            VideoCodec::AV1 => unreachable!(),
-        };
-        let profile = match codec {
-            VideoCodec::H264 => eAVEncH264VProfile_High.0 as u32,
-            VideoCodec::HEVC => eAVEncH265VProfile_Main_420_8.0 as u32,
-            VideoCodec::AV1 => 0,
-        };
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-        t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.0, size.1))?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
-        t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
-        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-        if !seq_header.is_empty() {
-            t.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, seq_header)?;
-        }
-        Ok(t)
-    }
 }
 
 /// Verifies QSV H.264 VDEnc end-to-end when an Intel GPU is present.
@@ -1615,7 +1811,7 @@ mod tests {
                 60,
                 RateControl::Vbr { bitrate_bps: 4_000_000 },
                 2,
-                true,
+                EncoderPreset::Fast,
             ) {
                 Ok(q) => q,
                 Err(e) => return eprintln!("skipped, QSV VDEnc unavailable ({e})"),
@@ -1686,7 +1882,8 @@ mod tests {
     }
 
     #[test]
-    fn qsv_open_rejects_av1_and_probes_hevc_without_panicking() {
+    fn qsv_probes_h264_hevc_av1_without_panicking() {
+        assert_eq!(QSV_DLL_NAMES, ["libmfx64-gen.dll", "libmfx-gen.dll", "libmfxhw64.dll"]);
         unsafe {
             let mut device = None;
             if D3D11CreateDevice(
@@ -1705,28 +1902,8 @@ mod tests {
                 return eprintln!("skipped, no GPU");
             }
             let device = device.unwrap();
-            let av1 = QsvEncoder::open(
-                &device,
-                VideoCodec::AV1,
-                (640, 360),
-                60,
-                RateControl::Vbr { bitrate_bps: 4_000_000 },
-                2,
-                true,
-            );
-            assert!(av1.is_err());
-
-            if let Err(err) = QsvEncoder::open(
-                &device,
-                VideoCodec::HEVC,
-                (640, 360),
-                60,
-                RateControl::Vbr { bitrate_bps: 4_000_000 },
-                2,
-                true,
-            ) {
-                eprintln!("HEVC VDEnc rejected cleanly ({err})");
-            }
+            let support = QsvEncoder::probe_adapter(&device);
+            eprintln!("QSV probe support = {support:?}");
         }
     }
 }

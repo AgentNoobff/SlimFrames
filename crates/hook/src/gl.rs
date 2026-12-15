@@ -301,6 +301,7 @@ struct InteropRing {
     gl_device: HANDLE,
     slots: Vec<InteropSlot>,
     handles: [u64; RING_SLOTS],
+    adapter_luid: (u32, i32),
     dxgi_format: u32,
     width: u32,
     height: u32,
@@ -422,6 +423,7 @@ impl InteropRing {
             gl_device,
             slots,
             handles,
+            adapter_luid: crate::com::d3d11_device_adapter_luid(device),
             dxgi_format: fmt,
             width,
             height,
@@ -718,23 +720,23 @@ impl GlHookState {
         match pref {
             GlBackend::Interop => {
                 let Some(r) = InteropRing::new(&self.procs, w, h) else { return false };
-                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, &r.handles);
+                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
                 self.ring = Some(GlRing::Interop(r));
                 true
             }
             GlBackend::Pbo => {
                 let Some(r) = PboRing::new(&self.procs, session, generation, w, h) else { return false };
-                session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, &[0; RING_SLOTS]);
+                session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, (0, 0), &[0; RING_SLOTS]);
                 self.ring = Some(GlRing::Pbo(r));
                 true
             }
             GlBackend::Auto => {
                 if let Some(r) = InteropRing::new(&self.procs, w, h) {
-                    session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, &r.handles);
+                    session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
                     self.ring = Some(GlRing::Interop(r));
                     true
                 } else if let Some(r) = PboRing::new(&self.procs, session, generation, w, h) {
-                    session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, &[0; RING_SLOTS]);
+                    session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, (0, 0), &[0; RING_SLOTS]);
                     self.ring = Some(GlRing::Pbo(r));
                     true
                 } else {
@@ -751,7 +753,7 @@ impl GlHookState {
         match self.ring.take() {
             Some(GlRing::Interop(r)) if r.width == w && r.height == h && matches!(pref, GlBackend::Auto | GlBackend::Interop) => {
                 let generation = session.next_generation();
-                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, &r.handles);
+                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
                 self.ring = Some(GlRing::Interop(r));
                 true
             }

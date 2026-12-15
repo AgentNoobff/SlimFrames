@@ -131,6 +131,7 @@ pub const IID_ID3D12_DEVICE: GUID = GUID::from_u128(0x189819f1_1db6_4b57_be54_18
 pub const IID_ID3D12_COMMAND_QUEUE: GUID = GUID::from_u128(0x0ec870a6_5d7e_4c22_8cfc_5baae07616ed);
 pub const IID_ID3D12_RESOURCE: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
 pub const IID_IDXGI_RESOURCE: GUID = GUID::from_u128(0x035f3ab4_482e_4e50_b41f_8a7f8bd8960b);
+pub const IID_IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
 pub const IID_IDXGI_SWAP_CHAIN1: GUID = GUID::from_u128(0x790a45f7_0d42_4876_983a_0a55cfe6f4aa);
 pub const IID_IDXGI_SWAP_CHAIN3: GUID = GUID::from_u128(0x94d99bdb_f1f8_4ab0_b236_7da0170edab1);
 pub const IID_IDXGI_FACTORY2: GUID = GUID::from_u128(0x50c83a1c_e072_4c48_87b0_3630fa36a6d0);
@@ -151,6 +152,8 @@ const SLOT_D3D11_CTX_FLUSH: usize = 111;
 const SLOT_D3D11_TEX2D_GET_DESC: usize = 10;
 
 const SLOT_DXGI_RES_GET_SHARED_HANDLE: usize = 8;
+const SLOT_DXGI_DEV_GET_ADAPTER: usize = 7;
+const SLOT_DXGI_ADAPTER_GET_DESC: usize = 8;
 
 const SLOT_DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_HWND: usize = 15;
 
@@ -658,6 +661,34 @@ pub fn tex_desc(tex: &ComPtr) -> D3d11Texture2dDesc {
         f(tex.as_ptr(), &mut desc);
     }
     desc
+}
+
+pub fn d3d11_device_adapter_luid(device: &ComPtr) -> (u32, i32) {
+    let Some(dxgi_dev) = device.query_interface(&IID_IDXGI_DEVICE) else {
+        return (0, 0);
+    };
+    let mut adapter_raw = ptr::null_mut();
+    let hr: HRESULT = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            vtbl_fn(dxgi_dev.as_ptr(), SLOT_DXGI_DEV_GET_ADAPTER);
+        f(dxgi_dev.as_ptr(), &mut adapter_raw)
+    };
+    let Some(adapter) = (if hr >= 0 { unsafe { ComPtr::from_raw(adapter_raw) } } else { None }) else {
+        return (0, 0);
+    };
+    let mut desc = [0u64; 38];
+    let hr: HRESULT = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT =
+            vtbl_fn(adapter.as_ptr(), SLOT_DXGI_ADAPTER_GET_DESC);
+        f(adapter.as_ptr(), desc.as_mut_ptr().cast::<u8>())
+    };
+    if hr < 0 {
+        return (0, 0);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(desc.as_ptr().cast::<u8>(), 304) };
+    let low = u32::from_ne_bytes(bytes[296..300].try_into().unwrap());
+    let high = i32::from_ne_bytes(bytes[300..304].try_into().unwrap());
+    (low, high)
 }
 
 pub unsafe fn swapchain_device_iid(swapchain: *mut c_void, iid: &GUID) -> Option<ComPtr> {

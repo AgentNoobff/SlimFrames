@@ -7,28 +7,32 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_FAIL, LUID, RECT};
-use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
-    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIDEO_COLOR,
+    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CAPS, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VIEWPORT,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
     ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -39,9 +43,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_EVENT_FLAG_NO_WAIT,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
@@ -62,7 +67,8 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VariantToUInt64};
 use windows::core::{GUID, HSTRING, Interface, Result};
 
-use crate::config::{RateControl, VideoCodec};
+use super::{amf, nvenc, qsv};
+use crate::config::{EncoderBackend, EncoderPreset, GpuPreference, RateControl, VideoCodec};
 use crate::media::{Packet, Stream, TICKS_PER_SECOND};
 
 pub const AUDIO_RATE: u32 = 48_000;
@@ -548,6 +554,12 @@ impl BlitFlip {
 
 fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32), align_16: bool) -> Result<ID3D11Texture2D> {
     let (tw, th) = if align_16 { (w.next_multiple_of(16), h.next_multiple_of(16)) } else { (w, h) };
+    let bind_candidates = [
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        D3D11_BIND_RENDER_TARGET.0 as u32,
+    ];
     let mut desc = D3D11_TEXTURE2D_DESC {
         Width: tw,
         Height: th,
@@ -556,20 +568,61 @@ fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32), align_16: bool) -> Re
         Format: DXGI_FORMAT_NV12,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        BindFlags: bind_candidates[0],
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
     let mut texture = None;
-    // Older drivers do not know the video-encoder bind flag.
-    if unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.is_err() {
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    let mut last_err = None;
+    for bind in bind_candidates {
+        desc.BindFlags = bind;
+        match unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) } {
+            Ok(()) => return Ok(texture.expect("CreateTexture2D returned no texture")),
+            Err(e) => last_err = Some(e),
+        }
     }
-    Ok(texture.expect("CreateTexture2D returned no texture"))
+    Err(last_err.expect("bind_candidates is non-empty"))
 }
 
 // ------------------------------------------------------------------ Video Encoders
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum EncoderBackendKind {
+    Nvenc,
+    Amf,
+    Qsv,
+    Mf,
+}
+
+impl EncoderBackendKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVENC",
+            Self::Amf => "AMF",
+            Self::Qsv => "QuickSync VDEnc",
+            Self::Mf => "Media Foundation",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+impl GpuVendor {
+    pub fn from_vendor_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            0x10DE => Self::Nvidia,
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            _ => Self::Other,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CodecSupport {
@@ -592,6 +645,54 @@ impl CodecSupport {
             VideoCodec::AV1 => self.av1,
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AdapterCapabilities {
+    pub luid: (i32, u32),
+    pub vendor: GpuVendor,
+    pub name: String,
+    pub is_display_adapter: bool,
+    pub dedicated_vram: usize,
+    pub nvenc: Option<CodecSupport>,
+    pub amf: Option<CodecSupport>,
+    pub qsv: Option<CodecSupport>,
+    pub mf: CodecSupport,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EncoderProbeReport {
+    pub ready: bool,
+    pub active_adapter_name: String,
+    pub active_vendor: GpuVendor,
+    pub active_backend: EncoderBackendKind,
+    pub codecs: CodecSupport,
+    pub has_nvidia: bool,
+    pub has_amd: bool,
+    pub has_intel: bool,
+    pub has_multi_gpu: bool,
+    pub dedicated_adapter_name: Option<String>,
+}
+
+impl Default for EncoderProbeReport {
+    fn default() -> Self {
+        Self {
+            ready: false,
+            active_adapter_name: String::new(),
+            active_vendor: GpuVendor::Other,
+            active_backend: EncoderBackendKind::Mf,
+            codecs: CodecSupport::default(),
+            has_nvidia: false,
+            has_amd: false,
+            has_intel: false,
+            has_multi_gpu: false,
+            dedicated_adapter_name: None,
+        }
+    }
+}
+
+pub fn luid_key(luid: LUID) -> (i32, u32) {
+    (luid.HighPart, luid.LowPart)
 }
 
 /// What the video encoder asks for next.
@@ -637,7 +738,9 @@ impl VideoEncoder {
         fps: u32,
         rate_control: RateControl,
         gop_seconds: u32,
+        preset: EncoderPreset,
     ) -> std::result::Result<Self, String> {
+        let adapter = unsafe { device.cast::<IDXGIDevice>().ok().and_then(|d| d.GetAdapter().ok()).and_then(|a| a.GetDesc().ok()).map(|d| d.AdapterLuid) };
         let hardware = unsafe { hardware_encoders(device, codec) }.unwrap_or_default();
         let software = if codec == VideoCodec::H264 {
             unsafe { software_encoders_h264() }.map_err(|e| e.to_string())?
@@ -645,21 +748,28 @@ impl VideoEncoder {
             Vec::new()
         };
         let mut last_error = format!("no {} encoder available", codec.label());
+        let mut hardware_failed = false;
         let candidates = hardware.into_iter().map(|a| (a, true)).chain(software.into_iter().map(|a| (a, false)));
         for (activate, hardware) in candidates {
-            match unsafe { Self::open(device, &activate, hardware, codec, size, fps, rate_control, gop_seconds) } {
+            match unsafe { Self::open(device, &activate, hardware, codec, size, fps, rate_control, gop_seconds, preset) } {
                 Ok(encoder) => return Ok(encoder),
                 Err(e) => {
                     if hardware {
-                        invalidate_codec_cache(codec);
+                        hardware_failed = true;
                     }
                     last_error = e.to_string();
                 }
             }
         }
+        if hardware_failed
+            && let Some(luid) = adapter
+        {
+            invalidate_codec_cache(luid, codec);
+        }
         Err(last_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn open(
         device: &ID3D11Device,
         activate: &IMFActivate,
@@ -669,6 +779,7 @@ impl VideoEncoder {
         fps: u32,
         rate_control: RateControl,
         gop_seconds: u32,
+        preset: EncoderPreset,
     ) -> Result<Self> {
         unsafe {
             let name = string_attribute(activate, &MFT_FRIENDLY_NAME_Attribute)
@@ -699,7 +810,12 @@ impl VideoEncoder {
                 // Disable B-frames and look-ahead reordering while allowing asynchronous pipelining
                 // in the hardware MFT (LowLatency=true serializes Intel QuickSync to ~40 FPS at 1080p).
                 let _ = set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-                let _ = set(&CODECAPI_AVEncCommonQualityVsSpeed, 0);
+                let quality_vs_speed = match preset {
+                    EncoderPreset::Fast => 0,
+                    EncoderPreset::Balanced => 50,
+                    EncoderPreset::Quality => 100,
+                };
+                let _ = set(&CODECAPI_AVEncCommonQualityVsSpeed, quality_vs_speed);
                 let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(false));
             }
 
@@ -860,6 +976,291 @@ fn decode_event(event: &windows::Win32::Media::MediaFoundation::IMFMediaEvent) -
     })
 }
 
+pub fn default_mpeg2_profile(codec: VideoCodec) -> u32 {
+    match codec {
+        VideoCodec::H264 => eAVEncH264VProfile_High.0 as u32,
+        VideoCodec::HEVC => eAVEncH265VProfile_Main_420_8.0 as u32,
+        VideoCodec::AV1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
+    }
+}
+
+pub fn build_encoded_video_type(
+    codec: VideoCodec,
+    size: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    profile: Option<u32>,
+    seq_header: &[u8],
+) -> Result<IMFMediaType> {
+    unsafe {
+        let subtype = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::HEVC => MFVideoFormat_HEVC,
+            VideoCodec::AV1 => MFVideoFormat_AV1,
+        };
+        let output = MFCreateMediaType()?;
+        output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        output.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        output.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.0, size.1))?;
+        output.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+        output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+        output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        if let Some(profile) = profile {
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        }
+        // Signalled in the stream, so players do not have to guess the colours.
+        output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        if !seq_header.is_empty() {
+            output.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, seq_header)?;
+        }
+        Ok(output)
+    }
+}
+
+/// Builds an ISO BMFF `av1C` box payload from the first AV1 sequence header OBU in `bitstream`.
+pub fn build_av1_codec_config_from_obu(bitstream: &[u8]) -> Option<Vec<u8>> {
+    let seq_obu = find_av1_sequence_header_obu(bitstream)?;
+    let header = seq_obu[0];
+    let has_ext = (header & 0x04) != 0;
+    let has_size = (header & 0x02) != 0;
+    let mut off = 1 + usize::from(has_ext);
+    let payload = if has_size {
+        let (sz, leb_len) = read_leb128(seq_obu.get(off..)?)?;
+        off += leb_len;
+        seq_obu.get(off..off + sz)?
+    } else {
+        seq_obu.get(off..)?
+    };
+    let mut r = BitReader::new(payload);
+    let seq_profile = r.read_bits(3)? as u8;
+    let _still_picture = r.read_bits(1)?;
+    let reduced_still_picture_header = r.read_bits(1)? != 0;
+
+    let mut seq_level_idx_0 = 0u8;
+    let mut seq_tier_0 = 0u8;
+    if reduced_still_picture_header {
+        seq_level_idx_0 = r.read_bits(5)? as u8;
+    } else {
+        let timing_info_present = r.read_bits(1)? != 0;
+        let mut decoder_model_info_present = false;
+        let mut buffer_delay_len = 0u32;
+        if timing_info_present {
+            r.skip_bits(64)?;
+            if r.read_bits(1)? != 0 {
+                r.skip_uvlc()?;
+            }
+            decoder_model_info_present = r.read_bits(1)? != 0;
+            if decoder_model_info_present {
+                buffer_delay_len = r.read_bits(5)? + 1;
+                r.skip_bits(42)?;
+            }
+        }
+        let initial_display_delay_present = r.read_bits(1)? != 0;
+        let operating_points_cnt_minus_1 = r.read_bits(5)?;
+        for i in 0..=operating_points_cnt_minus_1 {
+            r.skip_bits(12)?;
+            let level = r.read_bits(5)? as u8;
+            let tier = if level > 7 { r.read_bits(1)? as u8 } else { 0 };
+            if i == 0 {
+                seq_level_idx_0 = level;
+                seq_tier_0 = tier;
+            }
+            if decoder_model_info_present && r.read_bits(1)? != 0 {
+                r.skip_bits(2 * buffer_delay_len + 1)?;
+            }
+            if initial_display_delay_present && r.read_bits(1)? != 0 {
+                r.skip_bits(4)?;
+            }
+        }
+    }
+
+    let frame_w_bits = r.read_bits(4)? + 1;
+    let frame_h_bits = r.read_bits(4)? + 1;
+    r.skip_bits(frame_w_bits + frame_h_bits)?;
+    if !reduced_still_picture_header && r.read_bits(1)? != 0 {
+        r.skip_bits(7)?;
+    }
+    r.skip_bits(3)?;
+    let mut enable_order_hint = false;
+    if !reduced_still_picture_header {
+        r.skip_bits(4)?;
+        enable_order_hint = r.read_bits(1)? != 0;
+        if enable_order_hint {
+            r.skip_bits(2)?;
+        }
+        let force_screen_tools = if r.read_bits(1)? != 0 { 2 } else { r.read_bits(1)? };
+        if force_screen_tools > 0 && r.read_bits(1)? == 0 {
+            r.skip_bits(1)?;
+        }
+        if enable_order_hint {
+            r.skip_bits(3)?;
+        }
+    }
+    let _ = enable_order_hint;
+    r.skip_bits(3)?;
+
+    let high_bitdepth = r.read_bits(1)? as u8;
+    let twelve_bit = if seq_profile == 2 && high_bitdepth != 0 { r.read_bits(1)? as u8 } else { 0 };
+    let monochrome = if seq_profile != 1 { r.read_bits(1)? as u8 } else { 0 };
+    let (subsampling_x, subsampling_y, chroma_sample_position) = if monochrome != 0 {
+        (1u8, 1u8, 0u8)
+    } else {
+        let color_desc_present = r.read_bits(1)? != 0;
+        let (cp, tc, mc) = if color_desc_present {
+            (r.read_bits(8)?, r.read_bits(8)?, r.read_bits(8)?)
+        } else {
+            (2, 2, 2)
+        };
+        if cp == 1 && tc == 13 && mc == 0 {
+            (0, 0, 0)
+        } else {
+            let _color_range = r.read_bits(1)?;
+            let (sx, sy) = if seq_profile == 0 {
+                (1, 1)
+            } else if seq_profile == 1 {
+                (0, 0)
+            } else if twelve_bit != 0 {
+                let sx = r.read_bits(1)? as u8;
+                let sy = if sx != 0 { r.read_bits(1)? as u8 } else { 0 };
+                (sx, sy)
+            } else {
+                (1, 0)
+            };
+            let csp = if sx != 0 && sy != 0 { r.read_bits(2)? as u8 } else { 0 };
+            (sx, sy, csp)
+        }
+    };
+
+    let mut out = Vec::with_capacity(4 + seq_obu.len());
+    out.push(0x81);
+    out.push(((seq_profile & 0x07) << 5) | (seq_level_idx_0 & 0x1F));
+    out.push(
+        ((seq_tier_0 & 0x01) << 7)
+            | ((high_bitdepth & 0x01) << 6)
+            | ((twelve_bit & 0x01) << 5)
+            | ((monochrome & 0x01) << 4)
+            | ((subsampling_x & 0x01) << 3)
+            | ((subsampling_y & 0x01) << 2)
+            | (chroma_sample_position & 0x03),
+    );
+    out.push(0x00);
+    if has_size {
+        out.extend_from_slice(seq_obu);
+    } else {
+        out.push(header | 0x02);
+        if has_ext {
+            out.push(seq_obu[1]);
+        }
+        write_leb128(payload.len(), &mut out);
+        out.extend_from_slice(payload);
+    }
+    Some(out)
+}
+
+fn find_av1_sequence_header_obu(mut data: &[u8]) -> Option<&[u8]> {
+    while !data.is_empty() {
+        let header = data[0];
+        let obu_type = (header >> 3) & 0x0F;
+        let has_ext = (header & 0x04) != 0;
+        let has_size = (header & 0x02) != 0;
+        let mut off = 1 + usize::from(has_ext);
+        if off > data.len() {
+            return None;
+        }
+        if !has_size {
+            return (obu_type == 1).then_some(data);
+        }
+        let (size, leb_len) = read_leb128(&data[off..])?;
+        off += leb_len;
+        let end = off.checked_add(size)?;
+        if end > data.len() {
+            return None;
+        }
+        if obu_type == 1 {
+            return Some(&data[..end]);
+        }
+        data = &data[end..];
+    }
+    None
+}
+
+fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    for (i, &b) in data.iter().take(8).enumerate() {
+        value |= usize::from(b & 0x7F).checked_shl((i * 7) as u32)?;
+        if (b & 0x80) == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+fn write_leb128(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bits(&mut self, count: u32) -> Option<u32> {
+        if count == 0 {
+            return Some(0);
+        }
+        if count > 32 || self.bit_pos.checked_add(count as usize)? > self.data.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..count {
+            let byte = self.data[self.bit_pos / 8];
+            let shift = 7 - (self.bit_pos % 8);
+            val = (val << 1) | u32::from((byte >> shift) & 1);
+            self.bit_pos += 1;
+        }
+        Some(val)
+    }
+
+    fn skip_bits(&mut self, count: u32) -> Option<()> {
+        let next = self.bit_pos.checked_add(count as usize)?;
+        if next > self.data.len() * 8 {
+            return None;
+        }
+        self.bit_pos = next;
+        Some(())
+    }
+
+    fn skip_uvlc(&mut self) -> Option<()> {
+        let mut leading_zeros = 0u32;
+        while self.read_bits(1)? == 0 {
+            leading_zeros += 1;
+            if leading_zeros >= 32 {
+                return Some(());
+            }
+        }
+        self.skip_bits(leading_zeros)
+    }
+}
+
 unsafe fn set_output_type(
     mft: &IMFTransform,
     codec: VideoCodec,
@@ -867,42 +1268,11 @@ unsafe fn set_output_type(
     fps: u32,
     bitrate: u32,
 ) -> Result<()> {
-    let make = |profile: Option<u32>| -> Result<IMFMediaType> {
-        unsafe {
-            let subtype = match codec {
-                VideoCodec::H264 => MFVideoFormat_H264,
-                VideoCodec::HEVC => MFVideoFormat_HEVC,
-                VideoCodec::AV1 => MFVideoFormat_AV1,
-            };
-            let output = MFCreateMediaType()?;
-            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            output.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            output.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.0, size.1))?;
-            output.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
-            output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
-            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            if let Some(profile) = profile {
-                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-            }
-            // Signalled in the stream, so players do not have to guess the colours.
-            output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-            output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-            output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            Ok(output)
-        }
-    };
-    let profile = match codec {
-        VideoCodec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
-        VideoCodec::HEVC => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
-        VideoCodec::AV1 => Some(eAVEncAV1VProfile_Main_420_8.0 as u32),
-    };
-    let first = make(profile)?;
+    let first = build_encoded_video_type(codec, size, fps, bitrate, Some(default_mpeg2_profile(codec)), &[])?;
     match unsafe { mft.SetOutputType(0, &first, 0) } {
         Ok(()) => Ok(()),
         Err(_) if codec != VideoCodec::H264 => {
-            let fallback = make(None)?;
+            let fallback = build_encoded_video_type(codec, size, fps, bitrate, None, &[])?;
             unsafe { mft.SetOutputType(0, &fallback, 0) }
         }
         Err(e) => Err(e),
@@ -962,18 +1332,24 @@ fn pack_frame_type_qp(qp: u64) -> u64 {
     q | (q << 16) | (q << 32)
 }
 
-/// Cached hardware encoders for an adapter with Media Foundation kept alive.
+/// Cached Media Foundation hardware encoders per adapter with Media Foundation kept alive.
 struct Listed {
     adapter: LUID,
     encoders: [Vec<IMFActivate>; 3],
-    failed: [bool; 3],
     _media: Media,
 }
 
 // Media Foundation's activation objects are free-threaded.
 unsafe impl Send for Listed {}
 
-static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
+struct ProbeCache {
+    adapters: Vec<AdapterCapabilities>,
+    monitors: Vec<(isize, (i32, u32))>,
+}
+
+static LISTED: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
+static FAILED_BACKENDS: Mutex<Vec<((i32, u32), EncoderBackendKind, VideoCodec)>> = Mutex::new(Vec::new());
+static PROBE_CACHE: Mutex<Option<ProbeCache>> = Mutex::new(None);
 
 fn codec_index(codec: VideoCodec) -> usize {
     match codec {
@@ -983,32 +1359,312 @@ fn codec_index(codec: VideoCodec) -> usize {
     }
 }
 
-fn invalidate_codec_cache(codec: VideoCodec) {
-    if let Some(listed) = LISTED.lock().unwrap().as_mut() {
-        listed.encoders[codec_index(codec)].clear();
-        listed.failed[codec_index(codec)] = true;
+fn invalidate_codec_cache(adapter: LUID, codec: VideoCodec) {
+    let mut listed = LISTED.lock().unwrap();
+    if let Some(entry) = listed.iter_mut().find(|l| l.adapter == adapter) {
+        entry.encoders[codec_index(codec)].clear();
+    }
+    mark_backend_codec_unsupported(adapter, EncoderBackendKind::Mf, codec);
+}
+
+pub fn mark_backend_codec_unsupported(luid: LUID, backend: EncoderBackendKind, codec: VideoCodec) {
+    if backend == EncoderBackendKind::Mf && codec == VideoCodec::H264 {
+        return;
+    }
+    let key = (luid_key(luid), backend, codec);
+    let mut failed = FAILED_BACKENDS.lock().unwrap();
+    if !failed.contains(&key) {
+        failed.push(key);
     }
 }
 
+#[allow(dead_code)]
 pub fn mark_codec_unsupported(codec: VideoCodec) {
     if codec == VideoCodec::H264 {
         return;
     }
-    if let Some(listed) = LISTED.lock().unwrap().as_mut() {
-        listed.failed[codec_index(codec)] = true;
+    let listed = LISTED.lock().unwrap();
+    let Some(first) = listed.first() else {
+        return;
+    };
+    let luid = first.adapter;
+    drop(listed);
+    mark_backend_codec_unsupported(luid, EncoderBackendKind::Mf, codec);
+}
+
+fn is_failed(
+    failed: &[((i32, u32), EncoderBackendKind, VideoCodec)],
+    luid: (i32, u32),
+    backend: EncoderBackendKind,
+    codec: VideoCodec,
+) -> bool {
+    failed.contains(&(luid, backend, codec))
+}
+
+fn filtered_support(
+    support: CodecSupport,
+    luid: (i32, u32),
+    backend: EncoderBackendKind,
+    failed: &[((i32, u32), EncoderBackendKind, VideoCodec)],
+) -> CodecSupport {
+    CodecSupport {
+        h264: support.h264 && !is_failed(failed, luid, backend, VideoCodec::H264),
+        hevc: support.hevc && !is_failed(failed, luid, backend, VideoCodec::HEVC),
+        av1: support.av1 && !is_failed(failed, luid, backend, VideoCodec::AV1),
     }
 }
 
-pub fn codec_support() -> CodecSupport {
-    let listed = LISTED.lock().unwrap();
-    let Some(listed) = listed.as_ref() else {
-        return CodecSupport::default();
+fn backend_support(
+    adapter: &AdapterCapabilities,
+    backend: EncoderBackendKind,
+    failed: &[((i32, u32), EncoderBackendKind, VideoCodec)],
+) -> Option<CodecSupport> {
+    let raw = match backend {
+        EncoderBackendKind::Nvenc => adapter.nvenc?,
+        EncoderBackendKind::Amf => adapter.amf?,
+        EncoderBackendKind::Qsv => adapter.qsv?,
+        EncoderBackendKind::Mf => adapter.mf,
     };
-    CodecSupport {
-        h264: true,
-        hevc: !listed.failed[1] && !listed.encoders[1].is_empty(),
-        av1: !listed.failed[2] && !listed.encoders[2].is_empty(),
+    Some(filtered_support(raw, adapter.luid, backend, failed))
+}
+
+fn pick_display_adapter<'a>(adapters: &'a [AdapterCapabilities], display_luid: Option<(i32, u32)>) -> Option<&'a AdapterCapabilities> {
+    if let Some(target) = display_luid
+        && let Some(found) = adapters.iter().find(|a| a.luid == target)
+    {
+        return Some(found);
     }
+    adapters.iter().find(|a| a.is_display_adapter).or_else(|| adapters.first())
+}
+
+fn pick_dedicated_adapter(adapters: &[AdapterCapabilities]) -> Option<&AdapterCapabilities> {
+    adapters
+        .iter()
+        .filter(|a| matches!(a.vendor, GpuVendor::Nvidia | GpuVendor::Amd) && a.dedicated_vram > 0)
+        .max_by_key(|a| a.dedicated_vram)
+        .or_else(|| adapters.iter().filter(|a| !a.is_display_adapter && a.dedicated_vram > 0).max_by_key(|a| a.dedicated_vram))
+}
+
+fn adapter_supports_codec_any(
+    adapter: &AdapterCapabilities,
+    codec: VideoCodec,
+    qsv_low_power: bool,
+    failed: &[((i32, u32), EncoderBackendKind, VideoCodec)],
+) -> bool {
+    let mut kinds = Vec::with_capacity(4);
+    if adapter.nvenc.is_some() {
+        kinds.push(EncoderBackendKind::Nvenc);
+    }
+    if adapter.amf.is_some() {
+        kinds.push(EncoderBackendKind::Amf);
+    }
+    if qsv_low_power && adapter.qsv.is_some() {
+        kinds.push(EncoderBackendKind::Qsv);
+    }
+    kinds.push(EncoderBackendKind::Mf);
+    kinds
+        .into_iter()
+        .filter_map(|k| backend_support(adapter, k, failed))
+        .any(|s| s.supports(codec))
+}
+
+fn preferred_backends_for_adapter(
+    adapter: &AdapterCapabilities,
+    backend: EncoderBackend,
+    qsv_low_power: bool,
+) -> Vec<EncoderBackendKind> {
+    let explicit = match backend {
+        EncoderBackend::Auto => None,
+        EncoderBackend::Nvenc => Some(EncoderBackendKind::Nvenc),
+        EncoderBackend::Amf => Some(EncoderBackendKind::Amf),
+        EncoderBackend::Qsv => Some(EncoderBackendKind::Qsv),
+        EncoderBackend::Mf => Some(EncoderBackendKind::Mf),
+    };
+    if let Some(kind) = explicit {
+        if kind == EncoderBackendKind::Mf {
+            return vec![EncoderBackendKind::Mf];
+        }
+        return vec![kind, EncoderBackendKind::Mf];
+    }
+    let mut order = Vec::with_capacity(4);
+    if adapter.nvenc.is_some() {
+        order.push(EncoderBackendKind::Nvenc);
+    }
+    if adapter.amf.is_some() {
+        order.push(EncoderBackendKind::Amf);
+    }
+    if qsv_low_power && adapter.qsv.is_some() {
+        order.push(EncoderBackendKind::Qsv);
+    }
+    order.push(EncoderBackendKind::Mf);
+    order
+}
+
+/// Resolves the active adapter, backend, and codec support purely in memory from startup probe data.
+pub fn resolve_probe_report(
+    adapters: &[AdapterCapabilities],
+    failed: &[((i32, u32), EncoderBackendKind, VideoCodec)],
+    display_luid: Option<(i32, u32)>,
+    backend: EncoderBackend,
+    gpu: GpuPreference,
+    codec: VideoCodec,
+    qsv_low_power: bool,
+) -> EncoderProbeReport {
+    let Some(display) = pick_display_adapter(adapters, display_luid) else {
+        return EncoderProbeReport::default();
+    };
+    let dedicated = pick_dedicated_adapter(adapters);
+    let intel_qsv = adapters.iter().find(|a| a.qsv.is_some());
+    let has_nvidia = adapters.iter().any(|a| a.vendor == GpuVendor::Nvidia);
+    let has_amd = adapters.iter().any(|a| a.vendor == GpuVendor::Amd);
+    let has_intel = adapters.iter().any(|a| a.vendor == GpuVendor::Intel);
+    let has_multi_gpu = adapters.len() > 1;
+    let dedicated_adapter_name = dedicated.map(|a| a.name.clone());
+
+    let selected = match gpu {
+        GpuPreference::Display => display,
+        GpuPreference::Dedicated => dedicated.unwrap_or(display),
+        GpuPreference::Auto => {
+            if backend == EncoderBackend::Qsv && display.qsv.is_none()
+                && let Some(qsv_ad) = intel_qsv
+            {
+                qsv_ad
+            } else if let Some(ded) = dedicated.filter(|d| d.luid != display.luid) {
+                let explicit_dgpu_backend = (backend == EncoderBackend::Nvenc && display.nvenc.is_none() && ded.nvenc.is_some())
+                    || (backend == EncoderBackend::Amf && display.amf.is_none() && ded.amf.is_some());
+                let codec_upgrade = backend == EncoderBackend::Auto
+                    && !adapter_supports_codec_any(display, codec, qsv_low_power, failed)
+                    && adapter_supports_codec_any(ded, codec, qsv_low_power, failed);
+                if explicit_dgpu_backend || codec_upgrade {
+                    ded
+                } else {
+                    display
+                }
+            } else {
+                display
+            }
+        }
+    };
+
+    let order = preferred_backends_for_adapter(selected, backend, qsv_low_power);
+    let active_backend = order
+        .iter()
+        .copied()
+        .find(|&kind| backend_support(selected, kind, failed).is_some_and(|s| s.supports(codec)))
+        .or_else(|| order.iter().copied().find(|&kind| backend_support(selected, kind, failed).is_some()))
+        .unwrap_or(EncoderBackendKind::Mf);
+
+    let codecs = if backend == EncoderBackend::Auto {
+        let mut combined = backend_support(selected, EncoderBackendKind::Mf, failed).unwrap_or_default();
+        for kind in &order {
+            if let Some(sup) = backend_support(selected, *kind, failed) {
+                combined.h264 |= sup.h264;
+                combined.hevc |= sup.hevc;
+                combined.av1 |= sup.av1;
+            }
+        }
+        if gpu == GpuPreference::Auto
+            && let Some(ded) = dedicated.filter(|d| d.luid != selected.luid)
+        {
+            for kind in preferred_backends_for_adapter(ded, backend, qsv_low_power) {
+                if let Some(sup) = backend_support(ded, kind, failed) {
+                    combined.h264 |= sup.h264;
+                    combined.hevc |= sup.hevc;
+                    combined.av1 |= sup.av1;
+                }
+            }
+        }
+        combined
+    } else {
+        let requested = match backend {
+            EncoderBackend::Nvenc => EncoderBackendKind::Nvenc,
+            EncoderBackend::Amf => EncoderBackendKind::Amf,
+            EncoderBackend::Qsv => EncoderBackendKind::Qsv,
+            EncoderBackend::Mf => EncoderBackendKind::Mf,
+            EncoderBackend::Auto => EncoderBackendKind::Mf,
+        };
+        backend_support(selected, requested, failed)
+            .unwrap_or_else(|| backend_support(selected, EncoderBackendKind::Mf, failed).unwrap_or_default())
+    };
+
+    EncoderProbeReport {
+        ready: true,
+        active_adapter_name: selected.name.clone(),
+        active_vendor: selected.vendor,
+        active_backend,
+        codecs,
+        has_nvidia,
+        has_amd,
+        has_intel,
+        has_multi_gpu,
+        dedicated_adapter_name,
+    }
+}
+
+pub fn current_probe_report(
+    monitor_handle: Option<isize>,
+    backend: EncoderBackend,
+    gpu: GpuPreference,
+    codec: VideoCodec,
+    qsv_low_power: bool,
+) -> EncoderProbeReport {
+    let cache = PROBE_CACHE.lock().unwrap();
+    let Some(cache) = cache.as_ref() else {
+        return EncoderProbeReport::default();
+    };
+    let display_luid = monitor_handle
+        .and_then(|h| cache.monitors.iter().find(|&&(m, _)| m == h).map(|&(_, luid)| luid));
+    let failed = FAILED_BACKENDS.lock().unwrap();
+    resolve_probe_report(&cache.adapters, &failed, display_luid, backend, gpu, codec, qsv_low_power)
+}
+
+pub fn resolve_encode_adapter_luid(
+    capture_luid: LUID,
+    display_luid: Option<LUID>,
+    is_window_capture: bool,
+    backend: EncoderBackend,
+    gpu: GpuPreference,
+    codec: VideoCodec,
+    qsv_low_power: bool,
+) -> Option<LUID> {
+    let cache = PROBE_CACHE.lock().unwrap();
+    let cache = cache.as_ref()?;
+    let failed = FAILED_BACKENDS.lock().unwrap();
+    let adapters = &cache.adapters;
+    let display_key = display_luid.map(luid_key);
+    let capture_key = luid_key(capture_luid);
+    let display_adapter = display_key
+        .and_then(|k| adapters.iter().find(|a| a.luid == k))
+        .or_else(|| adapters.iter().find(|a| a.luid == capture_key))?;
+    let capture_adapter = adapters.iter().find(|a| a.luid == capture_key).unwrap_or(display_adapter);
+    let auto_base = if is_window_capture { capture_adapter } else { display_adapter };
+    let dedicated = pick_dedicated_adapter(adapters);
+    let intel_qsv = adapters.iter().find(|a| a.qsv.is_some());
+    let selected = match gpu {
+        GpuPreference::Display => display_adapter,
+        GpuPreference::Dedicated => dedicated.unwrap_or(capture_adapter),
+        GpuPreference::Auto => {
+            if backend == EncoderBackend::Qsv && auto_base.qsv.is_none()
+                && let Some(qsv_ad) = intel_qsv
+            {
+                qsv_ad
+            } else if let Some(ded) = dedicated.filter(|d| d.luid != auto_base.luid) {
+                let explicit_dgpu_backend = (backend == EncoderBackend::Nvenc && auto_base.nvenc.is_none() && ded.nvenc.is_some())
+                    || (backend == EncoderBackend::Amf && auto_base.amf.is_none() && ded.amf.is_some());
+                let codec_upgrade = backend == EncoderBackend::Auto
+                    && !adapter_supports_codec_any(auto_base, codec, qsv_low_power, &failed)
+                    && adapter_supports_codec_any(ded, codec, qsv_low_power, &failed);
+                if explicit_dgpu_backend || codec_upgrade {
+                    ded
+                } else {
+                    auto_base
+                }
+            } else {
+                auto_base
+            }
+        }
+    };
+    Some(LUID { LowPart: selected.luid.1, HighPart: selected.luid.0 })
 }
 
 /// Encoders of the GPU the device (and so every frame) lives on.
@@ -1019,7 +1675,7 @@ unsafe fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> Result<
 
 fn hardware_encoders_of(adapter: LUID, codec: VideoCodec) -> Result<Vec<IMFActivate>> {
     let mut listed = LISTED.lock().unwrap();
-    if let Some(cached) = listed.as_ref().filter(|l| l.adapter == adapter) {
+    if let Some(cached) = listed.iter().find(|l| l.adapter == adapter) {
         return Ok(cached.encoders[codec_index(codec)].clone());
     }
     let media = Media::start()?;
@@ -1029,7 +1685,7 @@ fn hardware_encoders_of(adapter: LUID, codec: VideoCodec) -> Result<Vec<IMFActiv
     let idx = codec_index(codec);
     let encoders = [h264, hevc, av1];
     let result = encoders[idx].clone();
-    *listed = Some(Listed { adapter, encoders, failed: [false; 3], _media: media });
+    listed.push(Listed { adapter, encoders, _media: media });
     Ok(result)
 }
 
@@ -1062,19 +1718,125 @@ unsafe fn enum_hardware(adapter: LUID, subtypes: &[GUID]) -> Result<Vec<IMFActiv
     }
 }
 
-/// Lists the hardware encoders for the target adapter (or default display GPU) in the background,
-/// then wakes the daemon once codec support is known.
+/// Probes all non-software GPUs and native/MF backends once at startup in the background,
+/// caching capabilities and monitor mappings for 0 ms in-memory Settings queries.
 pub fn probe_encoders_early(monitor_handle: Option<isize>, on_ready: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name("list-encoders".into()).spawn(move || {
         super::sys::init_com();
-        let luid = monitor_handle
-            .and_then(|m| unsafe { adapter_luid_for_monitor(m) })
-            .or_else(|| unsafe { default_adapter_luid() });
-        if let Some(luid) = luid {
+        let (adapters, monitors) = unsafe { discover_all_adapters() };
+        if adapters.is_empty()
+            && let Some(luid) = monitor_handle
+                .and_then(|m| unsafe { adapter_luid_for_monitor(m) })
+                .or_else(|| unsafe { default_adapter_luid() })
+        {
             let _ = hardware_encoders_of(luid, VideoCodec::H264);
         }
+        *PROBE_CACHE.lock().unwrap() = Some(ProbeCache { adapters, monitors });
         on_ready();
     });
+}
+
+unsafe fn create_probe_device(adapter: &IDXGIAdapter) -> Option<ID3D11Device> {
+    for extra in [D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Default::default()] {
+        let mut device = None;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | extra;
+        if unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        }
+        .is_ok()
+        {
+            return device;
+        }
+    }
+    None
+}
+
+unsafe fn discover_all_adapters() -> (Vec<AdapterCapabilities>, Vec<(isize, (i32, u32))>) {
+    let mut adapters = Vec::new();
+    let mut monitors = Vec::new();
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return (adapters, monitors);
+    };
+    for i in 0..16u32 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+            continue;
+        }
+        let luid = luid_key(desc.AdapterLuid);
+        let mut has_output = false;
+        for j in 0..16u32 {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(j) }) else {
+                break;
+            };
+            has_output = true;
+            if let Ok(odesc) = unsafe { output.GetDesc() } {
+                monitors.push((odesc.Monitor.0 as isize, luid));
+            }
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let vendor = GpuVendor::from_vendor_id(desc.VendorId);
+
+        let _ = hardware_encoders_of(desc.AdapterLuid, VideoCodec::H264);
+        let mf = {
+            let listed = LISTED.lock().unwrap();
+            listed
+                .iter()
+                .find(|l| l.adapter == desc.AdapterLuid)
+                .map(|l| CodecSupport {
+                    h264: true,
+                    hevc: !l.encoders[1].is_empty(),
+                    av1: !l.encoders[2].is_empty(),
+                })
+                .unwrap_or_default()
+        };
+
+        let base_adapter: Option<IDXGIAdapter> = adapter.cast().ok();
+        let device = base_adapter.as_ref().and_then(|a| unsafe { create_probe_device(a) });
+        let nvenc = if vendor == GpuVendor::Nvidia {
+            device.as_ref().and_then(nvenc::probe_adapter)
+        } else {
+            None
+        };
+        let amf = if vendor == GpuVendor::Amd {
+            device.as_ref().and_then(amf::probe_adapter)
+        } else {
+            None
+        };
+        let qsv = if vendor == GpuVendor::Intel {
+            device.as_ref().and_then(qsv::QsvEncoder::probe_adapter)
+        } else {
+            None
+        };
+
+        adapters.push(AdapterCapabilities {
+            luid,
+            vendor,
+            name,
+            is_display_adapter: has_output,
+            dedicated_vram: desc.DedicatedVideoMemory,
+            nvenc,
+            amf,
+            qsv,
+            mf,
+        });
+    }
+    (adapters, monitors)
 }
 
 unsafe fn default_adapter_luid() -> Option<LUID> {
@@ -1486,7 +2248,7 @@ mod tests {
             let Some((device, converter)) = gpu(SIZE) else { return };
             let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
             let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
-            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
+            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2, EncoderPreset::Balanced).unwrap();
             let packets = encode(&mut h264, &converter, FRAMES, 30);
             assert_eq!(packets.len(), FRAMES as usize);
             assert!(packets[0].key);
@@ -1547,7 +2309,7 @@ mod tests {
             let Some((device, converter)) = gpu(SIZE) else { return };
             let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
             let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
-            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
+            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2, EncoderPreset::Balanced).unwrap();
             let packets = encode(&mut h264, &converter, 5, 30);
             let out_type = h264.output_type().unwrap();
             let mut aacs = [Aac::new().unwrap(), Aac::new().unwrap(), Aac::new().unwrap()];
@@ -1628,7 +2390,7 @@ mod tests {
                     return;
                 };
                 let rc = RateControl::Vbr { bitrate_bps: 12_000_000 };
-                let mut h264 = VideoEncoder::open(&device, &activate, true, VideoCodec::H264, SIZE, 60, rc, 2).unwrap();
+                let mut h264 = VideoEncoder::open(&device, &activate, true, VideoCodec::H264, SIZE, 60, rc, 2, EncoderPreset::Balanced).unwrap();
                 let aac = Aac::new().unwrap();
                 assert_eq!(encode(&mut h264, &converter, 30, 60).len(), 30);
                 drop((h264, aac, converter, activate, device));
@@ -1638,5 +2400,127 @@ mod tests {
             assert!(grown < 10.0, "GPU memory grew {grown:.0} MB over four more recordings: {used:?}");
             drop(media);
         }
+    }
+
+    #[test]
+    fn av1_codec_config_parses_sequence_header_obu() {
+        // Minimal Main 4:2:0 8-bit 64x64 BT.709 sequence header OBU with size field.
+        // Byte 2 of av1C packs chroma_sample_position = 1 (0x0D) from the OBU's color_config.
+        let seq_obu: [u8; 14] = [
+            0x0A, 0x0C, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xE0, 0x00, 0x18, 0x04, 0x08, 0x08, 0x20,
+        ];
+        let mut bitstream = vec![0x12, 0x00]; // OBU_TEMPORAL_DELIMITER
+        bitstream.extend_from_slice(&seq_obu);
+        bitstream.extend_from_slice(&[0x32, 0x02, 0x00, 0x00]); // OBU_FRAME placeholder
+        let av1c = build_av1_codec_config_from_obu(&bitstream).expect("valid av1C");
+        assert_eq!(&av1c[..4], &[0x81, 0x00, 0x0D, 0x00]);
+        assert_eq!(&av1c[4..], &seq_obu);
+
+        // Minimal sRGB (cp=1, tc=13, mc=0) sequence header OBU without color_range bit (4:4:4).
+        let srgb_seq_obu: [u8; 14] = [
+            0x0A, 0x0C, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xE0, 0x00, 0x18, 0x20, 0x21, 0xA0, 0x10,
+        ];
+        let srgb_av1c = build_av1_codec_config_from_obu(&srgb_seq_obu).expect("valid sRGB av1C");
+        assert_eq!(&srgb_av1c[..4], &[0x81, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn sink_writer_muxes_av1_with_sequence_header() {
+        let _media = Media::start().unwrap();
+        let seq_obu: [u8; 14] = [
+            0x0A, 0x0C, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xE0, 0x00, 0x18, 0x04, 0x08, 0x08, 0x20,
+        ];
+        let av1c = build_av1_codec_config_from_obu(&seq_obu).expect("valid av1C");
+        let mut keyframe = vec![0x12, 0x00];
+        keyframe.extend_from_slice(&seq_obu);
+        keyframe.extend_from_slice(&[0x32, 0x04, 0x10, 0x00, 0x00, 0x00]);
+        let packet = Packet {
+            data: keyframe.into(),
+            time: 0,
+            duration: TICKS_PER_SECOND / 30,
+            key: true,
+        };
+
+        let mut passed_with = None;
+        for (label, blob) in [("av1c", av1c.as_slice()), ("raw_obu", seq_obu.as_slice()), ("empty", &[][..])] {
+            let path = std::env::temp_dir().join(format!("slimframes-av1-{label}-{}.mp4", std::process::id()));
+            let Ok(out_type) = build_encoded_video_type(
+                VideoCodec::AV1,
+                (64, 64),
+                30,
+                1_000_000,
+                Some(default_mpeg2_profile(VideoCodec::AV1)),
+                blob,
+            ) else {
+                continue;
+            };
+            if let Ok(mp4) = Mp4::create_replay(&path, &out_type, &[], 0)
+                && mp4.write(Stream::Video, &packet).is_ok()
+                && mp4.finish_replay().is_ok()
+            {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let _ = std::fs::remove_file(&path);
+                if bytes.windows(4).any(|w| w == b"av01") && bytes.windows(4).any(|w| w == b"av1C") {
+                    passed_with = Some(label);
+                    break;
+                }
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        eprintln!("IMFSinkWriter AV1 muxing accepted: {passed_with:?}");
+        assert_eq!(passed_with, Some("av1c"), "expected av1C in MF_MT_MPEG_SEQUENCE_HEADER to mux cleanly");
+    }
+
+    #[test]
+    fn probe_resolver_routes_hybrid_laptop_and_isolates_per_backend_failures() {
+        let igpu = AdapterCapabilities {
+            luid: (0, 100),
+            vendor: GpuVendor::Intel,
+            name: String::from("Intel UHD Graphics 630"),
+            is_display_adapter: true,
+            dedicated_vram: 128 * 1024 * 1024,
+            nvenc: None,
+            amf: None,
+            qsv: Some(CodecSupport { h264: true, hevc: true, av1: false }),
+            mf: CodecSupport { h264: true, hevc: true, av1: false },
+        };
+        let dgpu = AdapterCapabilities {
+            luid: (0, 200),
+            vendor: GpuVendor::Nvidia,
+            name: String::from("NVIDIA GeForce RTX 4070"),
+            is_display_adapter: false,
+            dedicated_vram: 8 * 1024 * 1024 * 1024,
+            nvenc: Some(CodecSupport { h264: true, hevc: true, av1: true }),
+            amf: None,
+            qsv: None,
+            mf: CodecSupport { h264: true, hevc: true, av1: true },
+        };
+        let adapters = [igpu, dgpu];
+
+        let auto_h264 = resolve_probe_report(&adapters, &[], Some((0, 100)), EncoderBackend::Auto, GpuPreference::Auto, VideoCodec::H264, true);
+        assert!(auto_h264.ready);
+        assert!(auto_h264.has_multi_gpu);
+        assert_eq!(auto_h264.active_vendor, GpuVendor::Intel);
+        assert_eq!(auto_h264.active_backend, EncoderBackendKind::Qsv);
+        assert!(auto_h264.codecs.av1, "Auto must expose dGPU AV1 as selectable in UI/Tray");
+
+        let auto_av1 = resolve_probe_report(&adapters, &[], Some((0, 100)), EncoderBackend::Auto, GpuPreference::Auto, VideoCodec::AV1, true);
+        assert_eq!(auto_av1.active_vendor, GpuVendor::Nvidia);
+        assert_eq!(auto_av1.active_backend, EncoderBackendKind::Nvenc);
+        assert!(auto_av1.codecs.av1);
+
+        let dedicated = resolve_probe_report(&adapters, &[], Some((0, 100)), EncoderBackend::Auto, GpuPreference::Dedicated, VideoCodec::H264, true);
+        assert_eq!(dedicated.active_vendor, GpuVendor::Nvidia);
+        assert_eq!(dedicated.active_backend, EncoderBackendKind::Nvenc);
+
+        let failed = vec![((0, 200), EncoderBackendKind::Nvenc, VideoCodec::HEVC)];
+        let dgpu_mf_hevc = resolve_probe_report(&adapters, &failed, Some((0, 100)), EncoderBackend::Auto, GpuPreference::Dedicated, VideoCodec::HEVC, true);
+        assert_eq!(dgpu_mf_hevc.active_backend, EncoderBackendKind::Mf);
+        assert!(dgpu_mf_hevc.codecs.hevc);
+
+        let igpu_hevc = resolve_probe_report(&adapters, &failed, Some((0, 100)), EncoderBackend::Auto, GpuPreference::Display, VideoCodec::HEVC, true);
+        assert_eq!(igpu_hevc.active_backend, EncoderBackendKind::Qsv);
+        assert!(igpu_hevc.codecs.hevc);
     }
 }

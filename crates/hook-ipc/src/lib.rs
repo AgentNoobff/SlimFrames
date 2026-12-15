@@ -1,11 +1,11 @@
 //! Shared memory protocol and lock-free ring state machine between SlimFrames and the hook DLL.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const RING_SLOTS: usize = 4;
 pub const BOOT_MAGIC: u32 = 0x5346_4842;
 pub const CTRL_MAGIC: u32 = 0x5346_4843;
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 pub const WM_HOOK_UNHOOK: u32 = 0x0400 + 432;
 pub const MAX_HOOK_WIDTH: u32 = 7680;
 pub const MAX_HOOK_HEIGHT: u32 = 4320;
@@ -116,6 +116,8 @@ pub struct HookControlBlock {
     pub slot_handles: [AtomicU64; RING_SLOTS],
     pub slot_pts_qpc: [AtomicU64; RING_SLOTS],
     pub swap_count: AtomicU64,
+    pub adapter_luid_low: AtomicU32,
+    pub adapter_luid_high: AtomicI32,
 }
 
 impl HookControlBlock {
@@ -134,6 +136,8 @@ impl HookControlBlock {
         self.dxgi_format.store(0, Ordering::Relaxed);
         self.flip_y.store(0, Ordering::Relaxed);
         self.swap_count.store(0, Ordering::Relaxed);
+        self.adapter_luid_low.store(0, Ordering::Relaxed);
+        self.adapter_luid_high.store(0, Ordering::Relaxed);
         for i in 0..RING_SLOTS {
             self.slot_state[i].store(SlotState::Free as u32, Ordering::Relaxed);
             self.slot_handles[i].store(0, Ordering::Relaxed);
@@ -263,7 +267,7 @@ mod tests {
     use std::mem::{align_of, size_of};
 
     const _: () = assert!(size_of::<HookBootBlock>() == 48);
-    const _: () = assert!(size_of::<HookControlBlock>() == 160);
+    const _: () = assert!(size_of::<HookControlBlock>() == 168);
     const _: () = assert!(align_of::<HookControlBlock>() == 8);
 
     fn zeroed_ctrl() -> HookControlBlock {

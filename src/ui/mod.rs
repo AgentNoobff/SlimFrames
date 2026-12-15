@@ -44,10 +44,13 @@ use widgets::{
     TextKey, UiAction, clipboard_read_text, contains,
 };
 
-use crate::config::{self, Config, MAX_BITRATE_KBPS, MAX_CQP, MAX_VOLUME, MIN_BITRATE_KBPS, MIN_CQP, Quality, Region, SourceTarget, VideoCodec};
+use crate::config::{
+    self, Config, EncoderBackend, MAX_BITRATE_KBPS, MAX_CQP, MAX_VOLUME, MIN_BITRATE_KBPS,
+    MIN_CQP, Quality, Region, SourceTarget, VideoCodec,
+};
 use crate::platform::audio::{self, AudioDeviceInfo};
 use crate::platform::capture::{self, MonitorInfo, WindowInfo};
-use crate::platform::encoder::CodecSupport;
+use crate::platform::encoder::{EncoderProbeReport, current_probe_report};
 use crate::platform::hook::{self, DetectedGamesReport};
 use crate::platform::hotkeys;
 use crate::platform::sys;
@@ -62,7 +65,7 @@ const TIMER_DEBOUNCE_ID: usize = 3;
 #[derive(Clone, PartialEq)]
 pub struct SettingsSnapshot {
     pub config: Config,
-    pub codec_support: CodecSupport,
+    pub probe_report: EncoderProbeReport,
     pub recording_locked: bool,
     pub hotkey_error: Option<String>,
 }
@@ -200,7 +203,7 @@ fn run_ui_thread(
 
     let init_snap = pending_sync.lock().unwrap().take().unwrap_or_else(|| SettingsSnapshot {
         config: Config::default(),
-        codec_support: CodecSupport::default(),
+        probe_report: EncoderProbeReport::default(),
         recording_locked: false,
         hotkey_error: None,
     });
@@ -561,6 +564,25 @@ impl WindowState {
         self.invalidate();
     }
 
+    fn live_probe_report_for(&self, codec: VideoCodec) -> EncoderProbeReport {
+        let monitor_handle = match &self.draft.source {
+            SourceTarget::Monitor { index } => self.monitors.get(*index).or_else(|| self.monitors.first()).map(|m| m.hmonitor),
+            SourceTarget::PrimaryMonitor | SourceTarget::Window { .. } => self.monitors.first().map(|m| m.hmonitor),
+        };
+        let live = current_probe_report(
+            monitor_handle,
+            self.draft.encoder_backend,
+            self.draft.encoder_gpu,
+            codec,
+            self.draft.intel_fast_encode,
+        );
+        if live.ready {
+            live
+        } else {
+            self.snapshot.probe_report.clone()
+        }
+    }
+
     fn render(&mut self) {
         if let Some((_, _, when)) = &self.banner
             && when.elapsed() > Duration::from_secs(4)
@@ -574,10 +596,11 @@ impl WindowState {
 
         self.renderer.begin(self.palette.window_bg);
         let banner_pair = self.banner.as_ref().map(|(m, e, _)| (m.clone(), *e));
+        let live_probe = self.live_probe_report_for(self.draft.codec);
         let anims = &self.toggle_anims;
         let view = PageView {
             config: &self.draft,
-            codec_support: self.snapshot.codec_support,
+            probe_report: &live_probe,
             recording_locked: self.snapshot.recording_locked,
             active_tab: self.active_tab,
             source_mode: self.source_mode,
@@ -840,10 +863,34 @@ impl WindowState {
                 self.emit_apply_now();
             }
             UiAction::SetCodec(codec) => {
-                if codec == VideoCodec::H264 || self.snapshot.codec_support.supports(codec) {
+                let probe = self.live_probe_report_for(codec);
+                if codec == VideoCodec::H264 || probe.codecs.supports(codec) {
                     self.draft.codec = codec;
                     self.emit_apply_now();
                 }
+            }
+            UiAction::SetEncoderBackend(backend) => {
+                self.draft.encoder_backend = backend;
+                if matches!(backend, EncoderBackend::Auto | EncoderBackend::Qsv) {
+                    self.draft.intel_fast_encode = true;
+                }
+                let probe = self.live_probe_report_for(self.draft.codec);
+                if self.draft.codec != VideoCodec::H264 && !probe.codecs.supports(self.draft.codec) {
+                    self.draft.codec = VideoCodec::H264;
+                }
+                self.emit_apply_now();
+            }
+            UiAction::SetEncoderPreset(preset) => {
+                self.draft.encoder_preset = preset;
+                self.emit_apply_now();
+            }
+            UiAction::SetEncoderGpu(gpu) => {
+                self.draft.encoder_gpu = gpu;
+                let probe = self.live_probe_report_for(self.draft.codec);
+                if self.draft.codec != VideoCodec::H264 && !probe.codecs.supports(self.draft.codec) {
+                    self.draft.codec = VideoCodec::H264;
+                }
+                self.emit_apply_now();
             }
             UiAction::SetQualityMode(mode) => {
                 self.draft.quality = match mode {
@@ -969,10 +1016,6 @@ impl WindowState {
             }
             UiAction::SetOpenGlMode(mode) => {
                 self.draft.opengl_capture_mode = mode;
-                self.emit_apply_now();
-            }
-            UiAction::ToggleIntelFastEncode => {
-                self.draft.intel_fast_encode = self.flip_toggle(self.draft.intel_fast_encode);
                 self.emit_apply_now();
             }
             UiAction::ToggleGamePriority => {

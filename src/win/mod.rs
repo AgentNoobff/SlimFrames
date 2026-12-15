@@ -2,6 +2,7 @@
 //! Direct3D 11, Media Foundation, and WASAPI.
 
 pub mod audio;
+mod amf;
 pub mod capture;
 mod cursor;
 mod duplication;
@@ -9,5 +10,6 @@ pub mod encoder;
 pub mod hook;
 pub mod hotkeys;
 mod mf;
+mod nvenc;
 mod qsv;
 pub mod sys;

@@ -34,6 +34,79 @@ impl VideoCodec {
     }
 }
 
+/// Hardware encoder backend preference (`auto` picks the native vendor API on the chosen GPU).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderBackend {
+    #[default]
+    Auto,
+    #[serde(alias = "nvidia")]
+    Nvenc,
+    #[serde(alias = "amd")]
+    Amf,
+    #[serde(alias = "intel", alias = "onevpl")]
+    Qsv,
+    #[serde(alias = "media_foundation")]
+    Mf,
+}
+
+impl EncoderBackend {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Nvenc => "NVENC",
+            Self::Amf => "AMF",
+            Self::Qsv => "QSV",
+            Self::Mf => "MF",
+        }
+    }
+}
+
+/// Vendor-agnostic speed vs quality preset mapped per encoder backend.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderPreset {
+    Fast,
+    #[default]
+    Balanced,
+    Quality,
+}
+
+impl EncoderPreset {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+        }
+    }
+}
+
+/// Adapter selection policy for hardware video encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuPreference {
+    #[default]
+    Auto,
+    #[serde(alias = "display_gpu")]
+    Display,
+    #[serde(alias = "dedicated_gpu", alias = "discrete")]
+    Dedicated,
+}
+
+impl GpuPreference {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Display => "Display GPU",
+            Self::Dedicated => "Dedicated GPU",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RateControl {
     Vbr { bitrate_bps: u32 },
@@ -297,6 +370,12 @@ pub struct Config {
     /// Use Intel fixed-function LowPower (VDEnc) H.264 encoder when available on Intel GPUs.
     #[serde(alias = "qsv_low_power")]
     pub intel_fast_encode: bool,
+    /// Video encoder backend preference (`auto`, `nvenc`, `amf`, `qsv`, `mf`).
+    pub encoder_backend: EncoderBackend,
+    /// Speed vs quality preset used by hardware video encoders (`fast`, `balanced`, `quality`).
+    pub encoder_preset: EncoderPreset,
+    /// GPU adapter routing preference (`auto`, `display`, `dedicated`).
+    pub encoder_gpu: GpuPreference,
     /// In-process OpenGL and Direct3D game capture policy.
     #[serde(alias = "game_hook_mode", deserialize_with = "deserialize_game_capture")]
     pub game_capture: GameCaptureMode,
@@ -350,6 +429,9 @@ impl Default for Config {
             cfr: false,
             game_priority: true,
             intel_fast_encode: true,
+            encoder_backend: EncoderBackend::Auto,
+            encoder_preset: EncoderPreset::Balanced,
+            encoder_gpu: GpuPreference::Auto,
             game_capture: GameCaptureMode::SafeList,
             game_capture_small_windows: true,
             game_capture_apps: default_game_capture_apps(),
@@ -494,6 +576,9 @@ impl Config {
             || self.cfr != other.cfr
             || self.game_priority != other.game_priority
             || self.intel_fast_encode != other.intel_fast_encode
+            || self.encoder_backend != other.encoder_backend
+            || self.encoder_preset != other.encoder_preset
+            || self.encoder_gpu != other.encoder_gpu
             || self.game_capture != other.game_capture
             || self.game_capture_small_windows != other.game_capture_small_windows
             || self.game_capture_apps != other.game_capture_apps
@@ -693,6 +778,29 @@ Example C - Smaller replay and recording files
   Impact             1 makes timeline scrubbing snappier in editors, 2 gives slightly better compression.
   Options            1 or 2
   Default            2
+
+"encoder_backend"
+  What it does       Chooses which GPU video encoder engine SlimFrames uses when recording.
+  Options
+    "auto"           Picks the best hardware engine for your GPU (NVENC, AMF, or QuickSync) and falls back to Media Foundation.
+    "nvenc"          Uses NVIDIA NVENC directly on GeForce and RTX GPUs.
+    "amf"            Uses AMD Advanced Media Framework directly on Radeon GPUs.
+    "qsv"            Uses Intel QuickSync or oneVPL fixed-function hardware directly on Intel GPUs.
+    "mf"             Forces Windows Media Foundation encoders.
+  Default            "auto"
+
+"encoder_preset"
+  What it does       Trades encoding speed for compression detail inside hardware encoders.
+  Options            "fast", "balanced", "quality"
+  Default            "balanced"
+
+"encoder_gpu"
+  What it does       Chooses which GPU runs video encoding on systems with integrated and discrete graphics.
+  Options
+    "auto"           Encodes on the capture GPU for zero-copy, upgrading to a dedicated GPU only for missing codecs like AV1.
+    "display"        Always encodes on the GPU wired to the monitor.
+    "dedicated"      Always encodes on the highest-performance discrete GPU using a low-overhead staging ring if needed.
+  Default            "auto"
 
 "stretch_16_9"
   What it does       Stretches narrower screens (such as 4 by 3 or portrait) to fill a 16 by 9 widescreen video instead of keeping narrow dimensions.
@@ -1033,6 +1141,15 @@ mod tests {
         assert!(a.session_changed(&b));
         b = a.clone();
         b.intel_fast_encode = false;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.encoder_backend = EncoderBackend::Nvenc;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.encoder_preset = EncoderPreset::Quality;
+        assert!(a.session_changed(&b));
+        b = a.clone();
+        b.encoder_gpu = GpuPreference::Dedicated;
         assert!(a.session_changed(&b));
         let aliased = Config::parse(r#"{"qsv_low_power": false}"#).unwrap();
         assert!(!aliased.intel_fast_encode);

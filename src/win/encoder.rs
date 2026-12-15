@@ -6,35 +6,46 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{LUID, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
-    ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Query, ID3D11RenderTargetView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::Interface;
 
+use super::amf::AmfEncoder;
 use super::capture::WakeCallback;
 use super::cursor::{CursorOverlay, CursorSample, map_cursor_placement};
-use super::mf::{Aac, BlitFlip, Converter, Media, Mp4, Scaler, VideoEncoder, VideoEvent, mark_codec_unsupported};
+use super::mf::{Aac, BlitFlip, Converter, Media, Mp4, Scaler, VideoEncoder, VideoEvent, mark_backend_codec_unsupported};
+use super::nvenc::NvencEncoder;
 use super::qsv::QsvEncoder;
-pub use super::mf::{CodecSupport, codec_support, probe_encoders_early};
+pub use super::mf::{
+    CodecSupport, EncoderBackendKind, EncoderProbeReport, current_probe_report,
+    probe_encoders_early,
+};
 use crate::capture::{Placement, placement};
-use crate::config::{Quality, VideoCodec};
+use crate::config::{EncoderBackend, EncoderPreset, Quality, RateControl, VideoCodec};
 use crate::media::{self, Clock, Muxer, Packet, Stream, TICKS_PER_SECOND};
 
 /// NV12 texture ring (24 textures, ~74 MB at 1080p or ~33 MB at 720p).
 /// QuickSync with `LowLatencyMode = false` can hold ~14 surfaces in-flight, so 24 slots leave
 /// headroom for queued, in-flight, and keepalive surfaces.
 const FRAME_TEXTURES: usize = 24;
+const BRIDGE_SLOTS: usize = 3;
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const VFR_KEEPALIVE: Duration = Duration::from_millis(300);
 
@@ -51,20 +62,39 @@ pub struct EncoderSettings {
     pub cfr: bool,
     pub game_priority: bool,
     pub qsv_low_power: bool,
+    pub backend: EncoderBackend,
+    pub preset: EncoderPreset,
 }
 
 enum HardwareVideoEncoder {
+    Nvenc(NvencEncoder),
+    Amf(AmfEncoder),
     Qsv(QsvEncoder),
     Mf(VideoEncoder),
 }
 
 impl HardwareVideoEncoder {
-    fn is_qsv(&self) -> bool {
-        matches!(self, Self::Qsv(_))
+    fn backend_kind(&self) -> EncoderBackendKind {
+        match self {
+            Self::Nvenc(_) => EncoderBackendKind::Nvenc,
+            Self::Amf(_) => EncoderBackendKind::Amf,
+            Self::Qsv(_) => EncoderBackendKind::Qsv,
+            Self::Mf(_) => EncoderBackendKind::Mf,
+        }
+    }
+
+    fn requires_16_alignment(&self) -> bool {
+        matches!(self.backend_kind(), EncoderBackendKind::Qsv)
+    }
+
+    fn requires_context_flush(&self) -> bool {
+        matches!(self.backend_kind(), EncoderBackendKind::Nvenc | EncoderBackendKind::Amf)
     }
 
     fn name(&self) -> &str {
         match self {
+            Self::Nvenc(n) => &n.name,
+            Self::Amf(a) => &a.name,
             Self::Qsv(q) => &q.name,
             Self::Mf(m) => &m.name,
         }
@@ -72,6 +102,8 @@ impl HardwareVideoEncoder {
 
     fn bind_textures(&mut self, textures: &[ID3D11Texture2D]) -> Result<(), String> {
         match self {
+            Self::Nvenc(n) => n.bind_textures(textures),
+            Self::Amf(a) => a.bind_textures(textures),
             Self::Qsv(q) => q.bind_textures(textures),
             Self::Mf(m) => m.bind_textures(textures).map_err(|e| e.to_string()),
         }
@@ -79,6 +111,8 @@ impl HardwareVideoEncoder {
 
     fn next_event(&mut self) -> Result<VideoEvent, String> {
         match self {
+            Self::Nvenc(n) => n.next_event(),
+            Self::Amf(a) => a.next_event(),
             Self::Qsv(q) => q.next_event(),
             Self::Mf(m) => m.next_event().map_err(|e| e.to_string()),
         }
@@ -86,6 +120,8 @@ impl HardwareVideoEncoder {
 
     fn try_next_event(&mut self) -> Result<Option<VideoEvent>, String> {
         match self {
+            Self::Nvenc(n) => n.try_next_event(),
+            Self::Amf(a) => a.try_next_event(),
             Self::Qsv(q) => q.try_next_event(),
             Self::Mf(m) => m.try_next_event().map_err(|e| e.to_string()),
         }
@@ -93,6 +129,8 @@ impl HardwareVideoEncoder {
 
     fn push_slot(&mut self, slot: usize, texture: &ID3D11Texture2D, time: i64, duration: i64) -> Result<(), String> {
         match self {
+            Self::Nvenc(n) => n.push(slot, time, duration),
+            Self::Amf(a) => a.push(slot, time, duration),
             Self::Qsv(q) => q.push(slot, time, duration),
             Self::Mf(m) => m.push_slot(slot, texture, time, duration).map_err(|e| e.to_string()),
         }
@@ -100,6 +138,8 @@ impl HardwareVideoEncoder {
 
     fn pull(&mut self) -> Result<Option<Packet>, String> {
         match self {
+            Self::Nvenc(n) => n.pull(),
+            Self::Amf(a) => a.pull(),
             Self::Qsv(q) => q.pull(),
             Self::Mf(m) => m.pull().map_err(|e| e.to_string()),
         }
@@ -107,6 +147,8 @@ impl HardwareVideoEncoder {
 
     fn force_keyframe(&mut self) {
         match self {
+            Self::Nvenc(n) => n.force_keyframe(),
+            Self::Amf(a) => a.force_keyframe(),
             Self::Qsv(q) => q.force_keyframe(),
             Self::Mf(m) => m.force_keyframe(),
         }
@@ -114,6 +156,8 @@ impl HardwareVideoEncoder {
 
     fn drain(&mut self) -> Result<(), String> {
         match self {
+            Self::Nvenc(n) => n.drain(),
+            Self::Amf(a) => a.drain(),
             Self::Qsv(q) => q.drain(),
             Self::Mf(m) => m.drain().map_err(|e| e.to_string()),
         }
@@ -121,6 +165,8 @@ impl HardwareVideoEncoder {
 
     fn output_type(&self) -> Result<IMFMediaType, String> {
         match self {
+            Self::Nvenc(n) => n.output_type(),
+            Self::Amf(a) => a.output_type(),
             Self::Qsv(q) => q.output_type(),
             Self::Mf(m) => m.output_type().map_err(|e| e.to_string()),
         }
@@ -174,6 +220,46 @@ struct Canvas {
     blit_flip: Option<Com<BlitFlip>>,
     cursor: Option<Com<CursorOverlay>>,
     direct_vp: bool,
+}
+
+struct SameLuidFallback {
+    src_dev_raw: usize,
+    size: (u32, u32),
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    pairs: [(Com<ID3D11Texture2D>, Com<ID3D11Texture2D>); BRIDGE_SLOTS],
+    next_idx: usize,
+}
+
+#[derive(Default)]
+struct SameLuidCache {
+    shared_handles: Vec<(usize, Com<ID3D11Texture2D>)>,
+    fallback: Option<SameLuidFallback>,
+}
+
+struct BridgeSlot {
+    cap_stage: Com<ID3D11Texture2D>,
+    stage_query: Com<ID3D11Query>,
+    enc_stage: Com<ID3D11Texture2D>,
+    occupied: bool,
+    pts: i64,
+}
+
+struct CrossGpuBridge {
+    src_device: Com<ID3D11Device>,
+    src_canvas: Canvas,
+    src_nv12: Vec<Com<ID3D11Texture2D>>,
+    nv12_size: (u32, u32),
+    slots: [BridgeSlot; BRIDGE_SLOTS],
+    write_idx: usize,
+    read_idx: usize,
+    pending: usize,
+}
+
+struct GpuPipeline {
+    canvas: Canvas,
+    same_luid: SameLuidCache,
+    cross_gpu: Option<CrossGpuBridge>,
+    first_frame_delivered: bool,
 }
 
 struct FrameThrottle {
@@ -240,17 +326,24 @@ impl Inner {
 
 pub struct Encoder {
     inner: Arc<Inner>,
-    gpu: Mutex<Canvas>,
+    gpu: Mutex<GpuPipeline>,
     throttle: Mutex<FrameThrottle>,
     aac: Mutex<Vec<Com<Aac>>>,
     thread: Option<JoinHandle<()>>,
     area: (u32, u32),
     input: (u32, u32),
     output: (u32, u32),
+    nv12_size: (u32, u32),
     device: Com<ID3D11Device>,
+    encode_luid: LUID,
+    adapter_name: String,
+    route_mode: AtomicU8,
+    align_16: bool,
     stretch_16_9: bool,
     encoder_name: String,
+    active_backend: EncoderBackendKind,
     active_codec: VideoCodec,
+    flush_after_convert: bool,
     fallback_notice: Option<String>,
     _media: Media,
 }
@@ -281,36 +374,26 @@ impl Encoder {
     ) -> Result<Self, String> {
         let fps = s.fps.max(1);
         let rc = s.quality.rate_control(s.codec, s.output.0, s.output.1, fps);
-        let qsv_candidate = (s.qsv_low_power && matches!(s.codec, VideoCodec::H264 | VideoCodec::HEVC))
-            .then(|| QsvEncoder::open(device, s.codec, s.output, fps, rc, s.gop_seconds, s.game_priority).ok())
-            .flatten();
-        let (mut video, active_codec, fallback_notice) = if let Some(qsv) = qsv_candidate {
-            (HardwareVideoEncoder::Qsv(qsv), s.codec, None)
-        } else {
-            match VideoEncoder::new(device, s.codec, s.output, fps, rc, s.gop_seconds) {
-                Ok(enc) => (HardwareVideoEncoder::Mf(enc), s.codec, None),
-                Err(e) if s.codec != VideoCodec::H264 => {
-                    mark_codec_unsupported(s.codec);
-                    let fallback_rc = s.quality.rate_control(VideoCodec::H264, s.output.0, s.output.1, fps);
-                    let (enc, codec) = if s.qsv_low_power {
-                        if let Ok(qsv) = QsvEncoder::open(device, VideoCodec::H264, s.output, fps, fallback_rc, s.gop_seconds, s.game_priority) {
-                            (HardwareVideoEncoder::Qsv(qsv), VideoCodec::H264)
-                        } else {
-                            let mf_enc = VideoEncoder::new(device, VideoCodec::H264, s.output, fps, fallback_rc, s.gop_seconds)
-                                .map_err(|h| format!("could not start {} ({e}) or fallback H.264 encoder ({h})", s.codec.label()))?;
-                            (HardwareVideoEncoder::Mf(mf_enc), VideoCodec::H264)
-                        }
-                    } else {
-                        let mf_enc = VideoEncoder::new(device, VideoCodec::H264, s.output, fps, fallback_rc, s.gop_seconds)
-                            .map_err(|h| format!("could not start {} ({e}) or fallback H.264 encoder ({h})", s.codec.label()))?;
-                        (HardwareVideoEncoder::Mf(mf_enc), VideoCodec::H264)
-                    };
-                    (enc, codec, Some(format!("{} unavailable, fell back to H.264", s.codec.label())))
-                }
-                Err(e) => return Err(format!("could not start the {} encoder ({e})", s.codec.label())),
-            }
+        let adapter_desc = unsafe {
+            device
+                .cast::<IDXGIDevice>()
+                .ok()
+                .and_then(|d| d.GetAdapter().ok())
+                .and_then(|a| a.GetDesc().ok())
         };
+        let luid = adapter_desc.map(|d| d.AdapterLuid);
+        let vendor_id = adapter_desc.map(|d| d.VendorId);
+        let adapter_name = adapter_desc
+            .map(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                String::from_utf16_lossy(&d.Description[..end])
+            })
+            .unwrap_or_else(|| String::from("Unknown GPU"));
+        let (mut video, active_codec, fallback_notice) =
+            open_with_fallback(device, luid, vendor_id, s.backend, s.qsv_low_power, s.codec, s.output, fps, s.quality, s.gop_seconds, s.preset, rc)?;
         let encoder_name = video.name().to_owned();
+        let active_backend = video.backend_kind();
+        let flush_after_convert = video.requires_context_flush();
         let mut aac_encoders = Vec::with_capacity(s.audio_tracks);
         let mut audio_formats = Vec::with_capacity(s.audio_tracks);
         for _ in 0..s.audio_tracks {
@@ -319,8 +402,15 @@ impl Encoder {
             aac_encoders.push(Com(aac));
         }
         outputs.lock().unwrap().set_audio_formats(audio_formats);
-        let canvas = create_canvas(device, s.input, s.output, video.is_qsv()).map_err(|e| e.to_string())?;
+        let align_16 = video.requires_16_alignment();
+        let canvas = create_canvas_with_slots(device, s.input, s.output, FRAME_TEXTURES, align_16)
+            .map_err(|e| e.to_string())?;
         let raw_textures = canvas.converter.0.textures();
+        let mut nv12_desc = D3D11_TEXTURE2D_DESC::default();
+        if let Some(first) = raw_textures.first() {
+            unsafe { first.GetDesc(&mut nv12_desc) };
+        }
+        let nv12_size = (nv12_desc.Width.max(s.output.0), nv12_desc.Height.max(s.output.1));
         video.bind_textures(&raw_textures)?;
         let textures = raw_textures.into_iter().map(Com).collect();
         let inner = Arc::new(Inner {
@@ -351,17 +441,29 @@ impl Encoder {
 
         Ok(Self {
             inner,
-            gpu: Mutex::new(canvas),
+            gpu: Mutex::new(GpuPipeline {
+                canvas,
+                same_luid: SameLuidCache::default(),
+                cross_gpu: None,
+                first_frame_delivered: false,
+            }),
             throttle: Mutex::new(FrameThrottle::new(fps)),
             aac: Mutex::new(aac_encoders),
             thread: Some(thread),
             area: s.area,
             input: s.input,
             output: s.output,
+            nv12_size,
             device: Com(device.clone()),
+            encode_luid: luid.unwrap_or_default(),
+            adapter_name,
+            route_mode: AtomicU8::new(0),
+            align_16,
             stretch_16_9: s.stretch_16_9,
             encoder_name,
+            active_backend,
             active_codec,
+            flush_after_convert,
             fallback_notice,
             _media: media,
         })
@@ -384,112 +486,390 @@ impl Encoder {
         if done_query.is_none() && !self.throttle.lock().unwrap().accept(started, pts) {
             return false;
         }
-        let Some(slot) = self.inner.queue.lock().unwrap().free_slot() else {
-            self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+        let placement = placement((w, h), self.input, region);
+        let Ok(src_dev) = (unsafe { source.GetDevice() }) else {
             return false;
         };
-        let placement = placement((w, h), self.input, region);
-        if let Err(e) = self.convert_to_slot(slot, source, (w, h), placement, cursor, flip_y, done_query) {
-            self.inner.record_error(format!("the GPU could not convert the picture: {e}"));
-            return false;
+
+        let mut gpu = self.gpu.lock().unwrap();
+        if src_dev.as_raw() == self.device.0.as_raw() {
+            let Some(slot) = self.inner.queue.lock().unwrap().free_slot() else {
+                self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            if let Err(e) = convert_on_canvas(
+                &self.device.0,
+                &mut gpu.canvas,
+                self.area,
+                self.input,
+                self.output,
+                self.stretch_16_9,
+                slot,
+                source,
+                (w, h),
+                &placement,
+                cursor,
+                flip_y,
+            ) {
+                self.inner.record_error(format!("the GPU could not convert the picture: {e}"));
+                return false;
+            }
+            unsafe {
+                if let Some(q) = done_query {
+                    gpu.canvas.context.0.End(q);
+                }
+                if self.flush_after_convert {
+                    gpu.canvas.context.0.Flush();
+                }
+            }
+            gpu.first_frame_delivered = true;
+            self.route_mode.store(0, Ordering::Relaxed);
+            self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
+            self.inner.queued.notify_one();
+            return true;
         }
-        self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
-        self.inner.queued.notify_one();
-        true
+
+        let src_luid = super::duplication::adapter_luid(&src_dev).unwrap_or_default();
+        let same_luid = src_luid == self.encode_luid && (src_luid.LowPart != 0 || src_luid.HighPart != 0);
+        if same_luid {
+            match self.push_same_luid(&mut gpu, &src_dev, source, (w, h), &placement, cursor, flip_y, done_query) {
+                Ok(Some(slot)) => {
+                    gpu.first_frame_delivered = true;
+                    self.route_mode.store(1, Ordering::Relaxed);
+                    self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
+                    self.inner.queued.notify_one();
+                    return true;
+                }
+                Ok(None) => return false,
+                Err(e) => {
+                    self.inner.record_error(format!("the GPU could not share the frame: {e}"));
+                    return false;
+                }
+            }
+        }
+
+        self.route_mode.store(2, Ordering::Relaxed);
+        match self.push_cross_gpu(&mut gpu, &src_dev, source, (w, h), &placement, cursor, flip_y, done_query, pts) {
+            Ok(queued_ok) => queued_ok,
+            Err(e) => {
+                self.inner.record_error(format!("cross-GPU transfer failed: {e}"));
+                false
+            }
+        }
     }
 
-    fn convert_to_slot(
+    #[allow(clippy::too_many_arguments)]
+    fn push_same_luid(
         &self,
-        slot: usize,
+        gpu: &mut GpuPipeline,
+        src_dev: &ID3D11Device,
         source: &ID3D11Texture2D,
         size: (u32, u32),
-        placement: Placement,
+        placement: &Placement,
         cursor: Option<CursorSample>,
         flip_y: bool,
         done_query: Option<&ID3D11Query>,
-    ) -> windows::core::Result<()> {
-        let mut gpu = self.gpu.lock().unwrap();
-        let gpu = &mut *gpu;
-        if cursor.is_none() && gpu.direct_vp && (!flip_y || gpu.converter.0.supports_mirror()) {
-            if let Some((src_rect, dst_rect)) = direct_rects(size, self.input, self.output, &placement, self.stretch_16_9, self.area) {
-                if gpu.converter.0.convert_direct(slot, source, size, src_rect, dst_rect, flip_y).is_ok() {
-                    if let Some(q) = done_query {
-                        unsafe { gpu.context.0.End(q) };
-                    }
-                    return Ok(());
-                }
-                if !flip_y {
-                    gpu.direct_vp = false;
-                }
-            }
-        }
-
-        let ctx = &gpu.context.0;
-        let mut scaled_rect = None;
+    ) -> windows::core::Result<Option<usize>> {
+        let Some(slot) = self.inner.queue.lock().unwrap().free_slot() else {
+            self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+        let src_ctx = unsafe { src_dev.GetImmediateContext()? };
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut src_desc) };
-        let format_mismatch = src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM;
-        let use_shader_flip = format_mismatch || (flip_y && (cursor.is_some() || !gpu.converter.0.supports_mirror()));
-        let mut flipped_on_canvas = false;
+
+        let opened_shared = if done_query.is_none()
+            && (src_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED.0 as u32) != 0
+        {
+            let handle = unsafe { source.cast::<IDXGIResource>()?.GetSharedHandle()? };
+            let key = handle.0 as usize;
+            let tex = if let Some((_, existing)) = gpu.same_luid.shared_handles.iter().find(|(k, _)| *k == key) {
+                existing.0.clone()
+            } else {
+                let mut opened: Option<ID3D11Texture2D> = None;
+                unsafe { self.device.0.OpenSharedResource(handle, &raw mut opened)? };
+                let opened = opened.expect("OpenSharedResource returned null");
+                if gpu.same_luid.shared_handles.len() >= 16 {
+                    gpu.same_luid.shared_handles.remove(0);
+                }
+                gpu.same_luid.shared_handles.push((key, Com(opened.clone())));
+                opened
+            };
+            unsafe { src_ctx.Flush() };
+            Some(tex)
+        } else {
+            None
+        };
+
+        if let Some(shared_tex) = opened_shared {
+            convert_on_canvas(
+                &self.device.0,
+                &mut gpu.canvas,
+                self.area,
+                self.input,
+                self.output,
+                self.stretch_16_9,
+                slot,
+                &shared_tex,
+                size,
+                placement,
+                cursor,
+                flip_y,
+            )?;
+            if self.flush_after_convert {
+                unsafe { gpu.canvas.context.0.Flush() };
+            }
+            return Ok(Some(slot));
+        }
+
+        let need_rebuild = gpu.same_luid.fallback.as_ref().is_none_or(|f| {
+            f.src_dev_raw != src_dev.as_raw() as usize || f.size != size || f.format != src_desc.Format
+        });
+        if need_rebuild {
+            let shared_desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            };
+            let mut pairs = Vec::with_capacity(BRIDGE_SLOTS);
+            for _ in 0..BRIDGE_SLOTS {
+                let mut src_tex: Option<ID3D11Texture2D> = None;
+                unsafe { src_dev.CreateTexture2D(&shared_desc, None, Some(&mut src_tex))? };
+                let src_tex = src_tex.expect("CreateTexture2D returned no shared bounce texture");
+                let handle = unsafe { src_tex.cast::<IDXGIResource>()?.GetSharedHandle()? };
+                let mut enc_tex: Option<ID3D11Texture2D> = None;
+                unsafe { self.device.0.OpenSharedResource(handle, &raw mut enc_tex)? };
+                pairs.push((
+                    Com(src_tex),
+                    Com(enc_tex.expect("OpenSharedResource returned null")),
+                ));
+            }
+            let pairs: [(Com<ID3D11Texture2D>, Com<ID3D11Texture2D>); BRIDGE_SLOTS] = pairs
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("exactly BRIDGE_SLOTS pairs"));
+            gpu.same_luid.fallback = Some(SameLuidFallback {
+                src_dev_raw: src_dev.as_raw() as usize,
+                size,
+                format: src_desc.Format,
+                pairs,
+                next_idx: 0,
+            });
+        }
+        let relay = gpu.same_luid.fallback.as_mut().unwrap();
+        let idx = relay.next_idx;
+        relay.next_idx = (idx + 1) % BRIDGE_SLOTS;
+        let (src_tex, enc_tex) = &relay.pairs[idx];
         unsafe {
-            if use_shader_flip && matches!(placement, Placement::Copy | Placement::Scale) {
-                let rect = match placement {
-                    Placement::Copy => RECT { left: 0, top: 0, right: self.input.0 as i32, bottom: self.input.1 as i32 },
-                    Placement::Scale => {
-                        let r = place(size, self.input, self.stretch_16_9, self.area);
-                        scaled_rect = Some(r);
-                        r
-                    }
-                    Placement::Crop(_) => unreachable!(),
-                };
-                if gpu.blit_flip.is_none() {
-                    gpu.blit_flip = BlitFlip::new(&self.device.0).ok().map(Com);
-                }
-                if let Some(blit) = gpu.blit_flip.as_mut()
-                    && blit.0.draw(ctx, &gpu.target.0, self.input, source, rect, flip_y).is_ok()
-                {
-                    flipped_on_canvas = true;
-                }
-            }
-            if !flipped_on_canvas {
-                match placement {
-                    Placement::Copy => {
-                        ctx.CopyResource(&gpu.texture.0, source);
-                    }
-                    Placement::Scale => {
-                        let rect = place(size, self.input, self.stretch_16_9, self.area);
-                        if draw_scaled(&self.device.0, ctx, &gpu.texture.0, &mut gpu.scaler, source, size, self.input, rect) {
-                            scaled_rect = Some(rect);
-                        } else {
-                            copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, self.input, (0, 0));
-                        }
-                    }
-                    Placement::Crop(origin) => {
-                        copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, self.input, origin);
-                    }
-                }
-            }
-            if let Some(sample) = cursor {
-                let origin = if let Placement::Crop(o) = placement { Some(o) } else { None };
-                let (cx, cy, scale) = map_cursor_placement(sample.x, sample.y, origin, scaled_rect, size);
-                if gpu.cursor.is_none() {
-                    gpu.cursor = CursorOverlay::new(&self.device.0).ok().map(Com);
-                }
-                if let Some(overlay) = gpu.cursor.as_mut() {
-                    let _ = overlay.0.draw(ctx, &gpu.target.0, self.input, sample, cx, cy, scale);
-                }
-            }
-            gpu.converter.0.set_canvas_mirror(flip_y && !flipped_on_canvas);
-            gpu.converter.0.convert(slot)?;
+            src_ctx.CopyResource(&src_tex.0, source);
             if let Some(q) = done_query {
-                ctx.End(q);
+                src_ctx.End(q);
+            }
+            src_ctx.Flush();
+        }
+        convert_on_canvas(
+            &self.device.0,
+            &mut gpu.canvas,
+            self.area,
+            self.input,
+            self.output,
+            self.stretch_16_9,
+            slot,
+            &enc_tex.0,
+            size,
+            placement,
+            cursor,
+            flip_y,
+        )?;
+        if self.flush_after_convert {
+            unsafe { gpu.canvas.context.0.Flush() };
+        }
+        Ok(Some(slot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_cross_gpu(
+        &self,
+        gpu: &mut GpuPipeline,
+        src_dev: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+        placement: &Placement,
+        cursor: Option<CursorSample>,
+        flip_y: bool,
+        done_query: Option<&ID3D11Query>,
+        pts: i64,
+    ) -> windows::core::Result<bool> {
+        let switched_device = gpu
+            .cross_gpu
+            .as_ref()
+            .is_some_and(|b| b.src_device.0.as_raw() != src_dev.as_raw());
+        if switched_device && let Some(mut old_bridge) = gpu.cross_gpu.take() {
+            let enc_ctx = &gpu.canvas.context.0;
+            self.drain_cross_gpu(&mut old_bridge, enc_ctx, &mut gpu.first_frame_delivered)?;
+        }
+        if gpu.cross_gpu.is_none() {
+            gpu.cross_gpu = Some(CrossGpuBridge::new(
+                src_dev,
+                &self.device.0,
+                self.input,
+                self.output,
+                self.nv12_size,
+                self.align_16,
+            )?);
+        }
+
+        let enc_ctx = gpu.canvas.context.0.clone();
+        let first_delivered = &mut gpu.first_frame_delivered;
+        let bridge = gpu.cross_gpu.as_mut().unwrap();
+
+        if bridge.pending == BRIDGE_SLOTS {
+            self.transfer_oldest_cross_gpu_slot(bridge, &enc_ctx, true, first_delivered)?;
+        }
+
+        let w = bridge.write_idx;
+        convert_on_canvas(
+            src_dev,
+            &mut bridge.src_canvas,
+            self.area,
+            self.input,
+            self.output,
+            self.stretch_16_9,
+            w,
+            source,
+            size,
+            placement,
+            cursor,
+            flip_y,
+        )?;
+        unsafe {
+            let src_ctx = &bridge.src_canvas.context.0;
+            src_ctx.CopyResource(&bridge.slots[w].cap_stage.0, &bridge.src_nv12[w].0);
+            src_ctx.End(&bridge.slots[w].stage_query.0);
+            if let Some(q) = done_query {
+                src_ctx.End(q);
+            }
+            src_ctx.Flush();
+        }
+        bridge.slots[w].pts = pts;
+        bridge.slots[w].occupied = true;
+        bridge.write_idx = (w + 1) % BRIDGE_SLOTS;
+        bridge.pending += 1;
+
+        while bridge.pending > 0 {
+            let force_wait = !*first_delivered;
+            if !self.transfer_oldest_cross_gpu_slot(bridge, &enc_ctx, force_wait, first_delivered)? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn drain_cross_gpu(
+        &self,
+        bridge: &mut CrossGpuBridge,
+        enc_ctx: &ID3D11DeviceContext,
+        first_delivered: &mut bool,
+    ) -> windows::core::Result<()> {
+        while bridge.pending > 0 {
+            if !self.transfer_oldest_cross_gpu_slot(bridge, enc_ctx, true, first_delivered)? {
+                break;
             }
         }
         Ok(())
     }
 
+    fn transfer_oldest_cross_gpu_slot(
+        &self,
+        bridge: &mut CrossGpuBridge,
+        enc_ctx: &ID3D11DeviceContext,
+        wait: bool,
+        first_delivered: &mut bool,
+    ) -> windows::core::Result<bool> {
+        if bridge.pending == 0 {
+            return Ok(false);
+        }
+        let r = bridge.read_idx;
+        let src_ctx = &bridge.src_canvas.context.0;
+        let query = &bridge.slots[r].stage_query.0;
+        let mut ready = unsafe { super::hook::query_done(src_ctx, query, false) };
+        if !ready && !wait {
+            return Ok(false);
+        }
+        if !ready {
+            unsafe { src_ctx.Flush() };
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < deadline {
+                if unsafe { super::hook::query_done(src_ctx, query, false) } {
+                    ready = true;
+                    break;
+                }
+                thread::sleep(Duration::from_micros(500));
+            }
+            if !ready {
+                bridge.slots[r].occupied = false;
+                bridge.read_idx = (r + 1) % BRIDGE_SLOTS;
+                bridge.pending -= 1;
+                self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+        }
+
+        let Some(enc_slot) = self.inner.queue.lock().unwrap().free_slot() else {
+            bridge.slots[r].occupied = false;
+            bridge.read_idx = (r + 1) % BRIDGE_SLOTS;
+            bridge.pending -= 1;
+            self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        };
+
+        let pts = bridge.slots[r].pts;
+        copy_nv12_staging_surfaces(
+            src_ctx,
+            &bridge.slots[r].cap_stage.0,
+            enc_ctx,
+            &bridge.slots[r].enc_stage.0,
+            bridge.nv12_size,
+        )?;
+        unsafe {
+            enc_ctx.CopyResource(&self.inner.textures[enc_slot].0, &bridge.slots[r].enc_stage.0);
+            if self.flush_after_convert {
+                enc_ctx.Flush();
+            }
+        }
+        bridge.slots[r].occupied = false;
+        bridge.read_idx = (r + 1) % BRIDGE_SLOTS;
+        bridge.pending -= 1;
+        *first_delivered = true;
+        self.inner.queue.lock().unwrap().frames.push_back((pts, enc_slot));
+        self.inner.queued.notify_one();
+        Ok(true)
+    }
+
     pub fn name(&self) -> &str {
         &self.encoder_name
+    }
+
+    pub fn active_backend(&self) -> EncoderBackendKind {
+        self.active_backend
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn route_label(&self) -> &'static str {
+        match self.route_mode.load(Ordering::Relaxed) {
+            1 => "Same-GPU Shared",
+            2 => "Cross-GPU Staging",
+            _ => "Direct Zero-Copy",
+        }
     }
 
     pub fn active_codec(&self) -> VideoCodec {
@@ -519,6 +899,15 @@ impl Encoder {
     }
 
     fn stop_threads(&mut self) {
+        {
+            let mut gpu = self.gpu.lock().unwrap();
+            let enc_ctx = gpu.canvas.context.0.clone();
+            let mut first = gpu.first_frame_delivered;
+            if let Some(mut bridge) = gpu.cross_gpu.take() {
+                let _ = self.drain_cross_gpu(&mut bridge, &enc_ctx, &mut first);
+                gpu.first_frame_delivered = first;
+            }
+        }
         self.inner.stop.store(true, Ordering::Release);
         self.inner.queued.notify_all();
         if let Some(t) = self.thread.take() {
@@ -655,7 +1044,197 @@ fn fit((w, h): (u32, u32), (cw, ch): (u32, u32)) -> RECT {
     RECT { left: left as i32, top: top as i32, right: (left + fw) as i32, bottom: (top + fh) as i32 }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn convert_on_canvas(
+    device: &ID3D11Device,
+    gpu: &mut Canvas,
+    area: (u32, u32),
+    input: (u32, u32),
+    output: (u32, u32),
+    stretch_16_9: bool,
+    slot: usize,
+    source: &ID3D11Texture2D,
+    size: (u32, u32),
+    placement: &Placement,
+    cursor: Option<CursorSample>,
+    flip_y: bool,
+) -> windows::core::Result<()> {
+    if cursor.is_none() && gpu.direct_vp && (!flip_y || gpu.converter.0.supports_mirror()) {
+        if let Some((src_rect, dst_rect)) = direct_rects(size, input, output, placement, stretch_16_9, area) {
+            if gpu.converter.0.convert_direct(slot, source, size, src_rect, dst_rect, flip_y).is_ok() {
+                return Ok(());
+            }
+            if !flip_y {
+                gpu.direct_vp = false;
+            }
+        }
+    }
+
+    let ctx = &gpu.context.0;
+    let mut scaled_rect = None;
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { source.GetDesc(&mut src_desc) };
+    let format_mismatch = src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM;
+    let use_shader_flip = format_mismatch || (flip_y && (cursor.is_some() || !gpu.converter.0.supports_mirror()));
+    let mut flipped_on_canvas = false;
+    unsafe {
+        if use_shader_flip && matches!(placement, Placement::Copy | Placement::Scale) {
+            let rect = match placement {
+                Placement::Copy => RECT { left: 0, top: 0, right: input.0 as i32, bottom: input.1 as i32 },
+                Placement::Scale => {
+                    let r = place(size, input, stretch_16_9, area);
+                    scaled_rect = Some(r);
+                    r
+                }
+                Placement::Crop(_) => unreachable!(),
+            };
+            if gpu.blit_flip.is_none() {
+                gpu.blit_flip = BlitFlip::new(device).ok().map(Com);
+            }
+            if let Some(blit) = gpu.blit_flip.as_mut()
+                && blit.0.draw(ctx, &gpu.target.0, input, source, rect, flip_y).is_ok()
+            {
+                flipped_on_canvas = true;
+            }
+        }
+        if !flipped_on_canvas {
+            match *placement {
+                Placement::Copy => {
+                    ctx.CopyResource(&gpu.texture.0, source);
+                }
+                Placement::Scale => {
+                    let rect = place(size, input, stretch_16_9, area);
+                    if draw_scaled(device, ctx, &gpu.texture.0, &mut gpu.scaler, source, size, input, rect) {
+                        scaled_rect = Some(rect);
+                    } else {
+                        copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, input, (0, 0));
+                    }
+                }
+                Placement::Crop(origin) => {
+                    copy_cropped(ctx, &gpu.texture.0, &gpu.target.0, source, size, input, origin);
+                }
+            }
+        }
+        if let Some(sample) = cursor {
+            let origin = if let Placement::Crop(o) = *placement { Some(o) } else { None };
+            let (cx, cy, scale) = map_cursor_placement(sample.x, sample.y, origin, scaled_rect, size);
+            if gpu.cursor.is_none() {
+                gpu.cursor = CursorOverlay::new(device).ok().map(Com);
+            }
+            if let Some(overlay) = gpu.cursor.as_mut() {
+                let _ = overlay.0.draw(ctx, &gpu.target.0, input, sample, cx, cy, scale);
+            }
+        }
+        gpu.converter.0.set_canvas_mirror(flip_y && !flipped_on_canvas);
+        gpu.converter.0.convert(slot)?;
+    }
+    Ok(())
+}
+
+impl CrossGpuBridge {
+    fn new(
+        src_dev: &ID3D11Device,
+        enc_dev: &ID3D11Device,
+        input: (u32, u32),
+        output: (u32, u32),
+        nv12_size: (u32, u32),
+        align_16: bool,
+    ) -> windows::core::Result<Self> {
+        let src_canvas = create_canvas_with_slots(src_dev, input, output, BRIDGE_SLOTS, align_16)?;
+        let src_nv12: Vec<Com<ID3D11Texture2D>> = src_canvas.converter.0.textures().into_iter().map(Com).collect();
+        let cap_desc = D3D11_TEXTURE2D_DESC {
+            Width: nv12_size.0,
+            Height: nv12_size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let enc_desc = D3D11_TEXTURE2D_DESC {
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..cap_desc
+        };
+        let q_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let mut slots_vec = Vec::with_capacity(BRIDGE_SLOTS);
+        for _ in 0..BRIDGE_SLOTS {
+            let mut cap_tex = None;
+            let mut enc_tex = None;
+            let mut q = None;
+            unsafe {
+                src_dev.CreateTexture2D(&cap_desc, None, Some(&mut cap_tex))?;
+                src_dev.CreateQuery(&q_desc, Some(&mut q))?;
+                enc_dev.CreateTexture2D(&enc_desc, None, Some(&mut enc_tex))?;
+            }
+            slots_vec.push(BridgeSlot {
+                cap_stage: Com(cap_tex.expect("cap staging texture")),
+                stage_query: Com(q.expect("stage query")),
+                enc_stage: Com(enc_tex.expect("enc staging texture")),
+                occupied: false,
+                pts: 0,
+            });
+        }
+        let slots: [BridgeSlot; BRIDGE_SLOTS] = slots_vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exactly BRIDGE_SLOTS elements"));
+        Ok(Self {
+            src_device: Com(src_dev.clone()),
+            src_canvas,
+            src_nv12,
+            nv12_size,
+            slots,
+            write_idx: 0,
+            read_idx: 0,
+            pending: 0,
+        })
+    }
+}
+
+fn copy_nv12_staging_surfaces(
+    src_ctx: &ID3D11DeviceContext,
+    cap_stage: &ID3D11Texture2D,
+    enc_ctx: &ID3D11DeviceContext,
+    enc_stage: &ID3D11Texture2D,
+    (w, h): (u32, u32),
+) -> windows::core::Result<()> {
+    let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+    let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        src_ctx.Map(cap_stage, 0, D3D11_MAP_READ, 0, Some(&mut src_map))?;
+        if let Err(e) = enc_ctx.Map(enc_stage, 0, D3D11_MAP_WRITE, 0, Some(&mut dst_map)) {
+            src_ctx.Unmap(cap_stage, 0);
+            return Err(e);
+        }
+        let rows = h as usize + (h as usize / 2);
+        let row_bytes = w as usize;
+        let sp = src_map.RowPitch as usize;
+        let dp = dst_map.RowPitch as usize;
+        let s_base = src_map.pData as *const u8;
+        let d_base = dst_map.pData as *mut u8;
+        for row in 0..rows {
+            std::ptr::copy_nonoverlapping(s_base.add(row * sp), d_base.add(row * dp), row_bytes);
+        }
+        enc_ctx.Unmap(enc_stage, 0);
+        src_ctx.Unmap(cap_stage, 0);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn create_canvas(device: &ID3D11Device, (w, h): (u32, u32), output: (u32, u32), align_16: bool) -> windows::core::Result<Canvas> {
+    create_canvas_with_slots(device, (w, h), output, FRAME_TEXTURES, align_16)
+}
+
+fn create_canvas_with_slots(
+    device: &ID3D11Device,
+    (w, h): (u32, u32),
+    output: (u32, u32),
+    slots: usize,
+    align_16: bool,
+) -> windows::core::Result<Canvas> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -677,7 +1256,7 @@ fn create_canvas(device: &ID3D11Device, (w, h): (u32, u32), output: (u32, u32), 
         device.CreateRenderTargetView(texture, None, Some(&mut target))?;
     }
     let texture = texture.expect("CreateTexture2D returned no texture");
-    let converter = Converter::new(device, &texture, (w, h), output, FRAME_TEXTURES, align_16)?;
+    let converter = Converter::new(device, &texture, (w, h), output, slots, align_16)?;
     Ok(Canvas {
         texture: Com(texture),
         target: Com(target.expect("CreateRenderTargetView returned no view")),
@@ -867,6 +1446,121 @@ fn encode_video(inner: &Inner, video: Com<HardwareVideoEncoder>) {
     }
 }
 
+fn candidate_backends(vendor_id: Option<u32>, backend: EncoderBackend, qsv_low_power: bool) -> Vec<EncoderBackendKind> {
+    match backend {
+        EncoderBackend::Auto => match vendor_id {
+            Some(0x10DE) => vec![EncoderBackendKind::Nvenc, EncoderBackendKind::Mf],
+            Some(0x1002) => vec![EncoderBackendKind::Amf, EncoderBackendKind::Mf],
+            Some(0x8086) => {
+                if qsv_low_power {
+                    vec![EncoderBackendKind::Qsv, EncoderBackendKind::Mf]
+                } else {
+                    vec![EncoderBackendKind::Mf]
+                }
+            }
+            Some(_) => vec![EncoderBackendKind::Mf],
+            None => {
+                let mut order = Vec::with_capacity(4);
+                order.push(EncoderBackendKind::Nvenc);
+                order.push(EncoderBackendKind::Amf);
+                if qsv_low_power {
+                    order.push(EncoderBackendKind::Qsv);
+                }
+                order.push(EncoderBackendKind::Mf);
+                order
+            }
+        },
+        EncoderBackend::Nvenc => vec![EncoderBackendKind::Nvenc, EncoderBackendKind::Mf],
+        EncoderBackend::Amf => vec![EncoderBackendKind::Amf, EncoderBackendKind::Mf],
+        EncoderBackend::Qsv => vec![EncoderBackendKind::Qsv, EncoderBackendKind::Mf],
+        EncoderBackend::Mf => vec![EncoderBackendKind::Mf],
+    }
+}
+
+fn open_video_backend(
+    device: &ID3D11Device,
+    kind: EncoderBackendKind,
+    codec: VideoCodec,
+    output: (u32, u32),
+    fps: u32,
+    rc: RateControl,
+    gop_seconds: u32,
+    preset: EncoderPreset,
+) -> Result<HardwareVideoEncoder, String> {
+    match kind {
+        EncoderBackendKind::Nvenc => {
+            NvencEncoder::open(device, codec, output, fps, rc, gop_seconds, preset).map(HardwareVideoEncoder::Nvenc)
+        }
+        EncoderBackendKind::Amf => {
+            AmfEncoder::open(device, codec, output, fps, rc, gop_seconds, preset).map(HardwareVideoEncoder::Amf)
+        }
+        EncoderBackendKind::Qsv => {
+            QsvEncoder::open(device, codec, output, fps, rc, gop_seconds, preset).map(HardwareVideoEncoder::Qsv)
+        }
+        EncoderBackendKind::Mf => {
+            VideoEncoder::new(device, codec, output, fps, rc, gop_seconds, preset).map(HardwareVideoEncoder::Mf)
+        }
+    }
+}
+
+fn try_backend_candidates(
+    device: &ID3D11Device,
+    luid: Option<LUID>,
+    candidates: &[EncoderBackendKind],
+    codec: VideoCodec,
+    output: (u32, u32),
+    fps: u32,
+    rc: RateControl,
+    gop_seconds: u32,
+    preset: EncoderPreset,
+) -> Result<(HardwareVideoEncoder, bool), String> {
+    let mut last_err = format!("no {} encoder available", codec.label());
+    for (idx, &kind) in candidates.iter().enumerate() {
+        match open_video_backend(device, kind, codec, output, fps, rc, gop_seconds, preset) {
+            Ok(enc) => return Ok((enc, idx > 0)),
+            Err(e) => {
+                if let Some(id) = luid {
+                    mark_backend_codec_unsupported(id, kind, codec);
+                }
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_fallback(
+    device: &ID3D11Device,
+    luid: Option<LUID>,
+    vendor_id: Option<u32>,
+    backend: EncoderBackend,
+    qsv_low_power: bool,
+    codec: VideoCodec,
+    output: (u32, u32),
+    fps: u32,
+    quality: Quality,
+    gop_seconds: u32,
+    preset: EncoderPreset,
+    rc: RateControl,
+) -> Result<(HardwareVideoEncoder, VideoCodec, Option<String>), String> {
+    let candidates = candidate_backends(vendor_id, backend, qsv_low_power);
+    match try_backend_candidates(device, luid, &candidates, codec, output, fps, rc, gop_seconds, preset) {
+        Ok((enc, used_fallback_backend)) => {
+            let notice = (backend != EncoderBackend::Auto && used_fallback_backend)
+                .then(|| format!("{} unavailable, fell back to {}", candidates[0].label(), enc.backend_kind().label()));
+            Ok((enc, codec, notice))
+        }
+        Err(e) if codec != VideoCodec::H264 => {
+            let fallback_rc = quality.rate_control(VideoCodec::H264, output.0, output.1, fps);
+            let (enc, _) = try_backend_candidates(device, luid, &candidates, VideoCodec::H264, output, fps, fallback_rc, gop_seconds, preset)
+                .map_err(|h| format!("could not start {} ({e}) or fallback H.264 encoder ({h})", codec.label()))?;
+            Ok((enc, VideoCodec::H264, Some(format!("{} unavailable, fell back to H.264", codec.label()))))
+        }
+        Err(e) => Err(format!("could not start the {} encoder ({e})", codec.label())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1689,127 @@ mod tests {
         assert_eq!(rect(place((1440, 2560), (3840, 2160), true, (1440, 2560))), (0, 0, 3840, 2160));
         assert_eq!(rect(place((1600, 1080), canvas, true, area)), (160, 0, 1760, 1080));
         assert_eq!(rect(place((1000, 1080), canvas, true, area)), (460, 0, 1460, 1080));
+    }
+
+    #[test]
+    fn candidate_backends_honor_explicit_and_auto_preferences() {
+        assert_eq!(
+            candidate_backends(Some(0x10DE), EncoderBackend::Auto, true),
+            vec![EncoderBackendKind::Nvenc, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x1002), EncoderBackend::Auto, true),
+            vec![EncoderBackendKind::Amf, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x8086), EncoderBackend::Auto, true),
+            vec![EncoderBackendKind::Qsv, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x8086), EncoderBackend::Auto, false),
+            vec![EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(None, EncoderBackend::Auto, true),
+            vec![EncoderBackendKind::Nvenc, EncoderBackendKind::Amf, EncoderBackendKind::Qsv, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x8086), EncoderBackend::Nvenc, false),
+            vec![EncoderBackendKind::Nvenc, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x10DE), EncoderBackend::Amf, false),
+            vec![EncoderBackendKind::Amf, EncoderBackendKind::Mf]
+        );
+        assert_eq!(
+            candidate_backends(Some(0x10DE), EncoderBackend::Qsv, false),
+            vec![EncoderBackendKind::Qsv, EncoderBackendKind::Mf]
+        );
+        assert_eq!(candidate_backends(Some(0x10DE), EncoderBackend::Mf, true), vec![EncoderBackendKind::Mf]);
+    }
+
+    #[test]
+    fn cross_gpu_bridge_transfers_nv12_between_two_devices() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        unsafe {
+            let create = |kind| {
+                let mut dev = None;
+                let _ = D3D11CreateDevice(
+                    None,
+                    kind,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    None,
+                );
+                dev
+            };
+            let Some(hw) = create(D3D_DRIVER_TYPE_HARDWARE) else {
+                return eprintln!("skipped, no hardware D3D11 device");
+            };
+            let Some(warp) = create(D3D_DRIVER_TYPE_WARP) else {
+                return eprintln!("skipped, no WARP D3D11 device");
+            };
+            let Ok(mut bridge) = CrossGpuBridge::new(&hw, &warp, (64, 64), (64, 64), (64, 64), false) else {
+                return eprintln!("skipped, VideoProcessor unavailable on WARP");
+            };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let pixel = [0x80u8, 0x40, 0xC0, 0xFF];
+            let init_data = vec![pixel; 64 * 64];
+            let sub = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
+                pSysMem: init_data.as_ptr().cast(),
+                SysMemPitch: 64 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut src_tex = None;
+            hw.CreateTexture2D(&desc, Some(&sub), Some(&mut src_tex)).unwrap();
+            let src_tex = src_tex.unwrap();
+            convert_on_canvas(
+                &hw,
+                &mut bridge.src_canvas,
+                (64, 64),
+                (64, 64),
+                (64, 64),
+                false,
+                0,
+                &src_tex,
+                (64, 64),
+                &Placement::Copy,
+                None,
+                false,
+            )
+            .unwrap();
+            let hw_ctx = bridge.src_canvas.context.0.clone();
+            let warp_ctx = warp.GetImmediateContext().unwrap();
+            hw_ctx.CopyResource(&bridge.slots[0].cap_stage.0, &bridge.src_nv12[0].0);
+            hw_ctx.End(&bridge.slots[0].stage_query.0);
+            hw_ctx.Flush();
+            while !crate::win::hook::query_done(&hw_ctx, &bridge.slots[0].stage_query.0, false) {
+                thread::yield_now();
+            }
+            copy_nv12_staging_surfaces(&hw_ctx, &bridge.slots[0].cap_stage.0, &warp_ctx, &bridge.slots[0].enc_stage.0, (64, 64)).unwrap();
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            hw_ctx.Map(&bridge.slots[0].cap_stage.0, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let sample_y = *(map.pData as *const u8);
+            hw_ctx.Unmap(&bridge.slots[0].cap_stage.0, 0);
+            assert!(sample_y > 0, "expected converted luma to be non-zero");
+        }
     }
 }
