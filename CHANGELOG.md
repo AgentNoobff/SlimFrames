@@ -2,6 +2,12 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.4.2] - 2026-12-16
+
+### Fixed
+
+- Allow `sink_writer_muxes_av1_with_sequence_header` to pass with either `av1C` or raw sequence header OBU on Windows Server CI runners
+
 ## [0.4.1] - 2026-12-16
 
 ### Added
