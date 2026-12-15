@@ -33,6 +33,8 @@ pub enum SettingItem {
     ReplaySeconds,
     FlashHud,
     ToastNotifications,
+    AppUpdates,
+    AutoUpdate,
     SourcePicker,
     RegionPicker,
     Cursor,
@@ -64,7 +66,9 @@ impl SettingItem {
             | Self::AutoReplay
             | Self::ReplaySeconds
             | Self::FlashHud
-            | Self::ToastNotifications => NavTab::General,
+            | Self::ToastNotifications
+            | Self::AppUpdates
+            | Self::AutoUpdate => NavTab::General,
             Self::SourcePicker | Self::RegionPicker | Self::Cursor | Self::Stretch169 => NavTab::Source,
             Self::Resolution
             | Self::Fps
@@ -92,6 +96,8 @@ impl SettingItem {
             Self::ReplaySeconds => "replay buffer seconds duration length ram memory replay_seconds",
             Self::FlashHud => "status pill hud overlay feedback flash_hud",
             Self::ToastNotifications => "windows toast notifications alerts banner toast_notifications",
+            Self::AppUpdates => "app updates check github version release latest update",
+            Self::AutoUpdate => "auto update automatic updates github release auto_update",
             Self::SourcePicker => "source display monitor screen window capture target primary_monitor",
             Self::RegionPicker => "region crop area rectangle screen bounds x y width height",
             Self::Cursor => "cursor mouse pointer show hide",
@@ -118,12 +124,14 @@ impl SettingItem {
     }
 }
 
-const GENERAL_ITEMS: [SettingItem; 5] = [
+const GENERAL_ITEMS: [SettingItem; 7] = [
     SettingItem::OutputFolder,
     SettingItem::AutoReplay,
     SettingItem::ReplaySeconds,
     SettingItem::FlashHud,
     SettingItem::ToastNotifications,
+    SettingItem::AppUpdates,
+    SettingItem::AutoUpdate,
 ];
 const SOURCE_ITEMS: [SettingItem; 4] = [
     SettingItem::SourcePicker,
@@ -221,6 +229,8 @@ pub struct PageView<'a> {
     pub hovered_id: Option<u64>,
     pub scroll_y: f32,
     pub banner: Option<&'a (String, bool)>,
+    pub update: &'a super::UpdateUiState,
+    pub update_banner_dismissed: bool,
     pub toggle_anim: &'a dyn Fn(u64, bool) -> f32,
 }
 
@@ -336,6 +346,34 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
     r.draw_text(page_title, TextKind::Title, rect(content_x, 14.0, content_w, 34.0), p.text_primary, true);
 
     let mut clip_top = 56.0;
+    if !view.update_banner_dismissed
+        && let Some((msg, can_install, install_label)) = update_prompt_banner(view.update)
+    {
+        let u_r = rect(content_x, clip_top, content_w, 40.0);
+        r.fill_round(u_r, 8.0, p.accent_soft);
+        r.stroke_round(u_r, 8.0, p.accent, 1.3);
+
+        let x_r = rect(u_r.right - 30.0, u_r.top + 8.0, 22.0, 24.0);
+        let xid = alloc_id(&mut next_id);
+        let x_fg = if view.hovered_id == Some(xid) { p.text_primary } else { p.text_muted };
+        draw_icon(&r.ctx, &r.brush, &r.stroke, IconKind::Close, inset(x_r, 5.0, 6.0), x_fg);
+        hits.push(HitBox { id: xid, rect: x_r, action: UiAction::DismissUpdateBanner, cursor: CursorKind::Hand, enabled: true });
+
+        let btn_w = 104.0;
+        let btn_r = rect(x_r.left - btn_w - 8.0, u_r.top + 6.0, btn_w, 28.0);
+        let bid = alloc_id(&mut next_id);
+        draw_button(r, p, btn_r, install_label, ButtonStyle::Primary, view.hovered_id == Some(bid), can_install, None);
+        hits.push(HitBox { id: bid, rect: btn_r, action: UiAction::InstallUpdateNow, cursor: CursorKind::Hand, enabled: can_install });
+
+        r.draw_text(
+            &msg,
+            TextKind::Small,
+            rect(u_r.left + 12.0, u_r.top, (btn_r.left - u_r.left - 20.0).max(80.0), 40.0),
+            p.text_primary,
+            true,
+        );
+        clip_top += 48.0;
+    }
     if view.recording_locked {
         let warn_r = rect(content_x, clip_top, content_w, 30.0);
         r.fill_round(warn_r, 6.0, p.warning_bg);
@@ -540,6 +578,24 @@ fn draw_setting_item(
             "Windows Notifications",
             "Sends Windows Action Center banners when clips or recordings finish saving.",
             v.config.toast_notifications, true, UiAction::ToggleToast, v.hovered_id, v.toggle_anim, hits, next_id,
+        ),
+        SettingItem::AppUpdates => {
+            let (desc, btn_label, btn_style, action, btn_enabled) = update_card_info(v.update);
+            let h = measure_setting_card_height(r, w, "App Updates", &desc, 148.0);
+            let card = rect(x, y, w, h);
+            draw_card_frame(r, p, card, false, false);
+            draw_setting_card_text(r, p, card, "App Updates", &desc, 148.0, true);
+            let btn_r = rect(card.right - 134.0, card.top + (h - 30.0) * 0.5, 118.0, 30.0);
+            let bid = alloc_id(next_id);
+            draw_button(r, p, btn_r, &btn_label, btn_style, v.hovered_id == Some(bid), btn_enabled, None);
+            hits.push(HitBox { id: bid, rect: btn_r, action, cursor: CursorKind::Hand, enabled: btn_enabled });
+            h
+        }
+        SettingItem::AutoUpdate => draw_toggle_card(
+            r, p, x, y, w,
+            "Automatic Updates",
+            "Automatically downloads and installs new releases from GitHub on startup and while running.",
+            v.config.auto_update, true, UiAction::ToggleAutoUpdate, v.hovered_id, v.toggle_anim, hits, next_id,
         ),
         SettingItem::SourcePicker => {
             let mut cy = y;
@@ -1398,6 +1454,84 @@ fn draw_dropdown_portal(
     pop
 }
 
+fn update_prompt_banner(update: &super::UpdateUiState) -> Option<(String, bool, &'static str)> {
+    match &update.stage {
+        super::UpdateStage::Available { tag, countdown_secs } => {
+            let msg = match countdown_secs {
+                Some(s) => format!("SlimFrames {tag} is ready (installing in {s}s)."),
+                None => format!("Update available for SlimFrames ({tag}, current v{}).", update.current_version),
+            };
+            Some((msg, true, "Update Now"))
+        }
+        super::UpdateStage::Downloading { tag } => Some((format!("Downloading SlimFrames {tag} from GitHub..."), false, "Downloading...")),
+        super::UpdateStage::WaitingForRecording { tag } => Some((format!("SlimFrames {tag} downloaded. Installs when recording stops."), false, "Waiting...")),
+        super::UpdateStage::Installing { tag } => Some((format!("Installing SlimFrames {tag}..."), false, "Installing...")),
+        _ => None,
+    }
+}
+
+fn update_card_info(update: &super::UpdateUiState) -> (String, String, ButtonStyle, UiAction, bool) {
+    let cur = &update.current_version;
+    match &update.stage {
+        super::UpdateStage::Idle => (
+            format!("Current version v{cur}. Update checks remain enabled automatically."),
+            "Check Now".into(),
+            ButtonStyle::Secondary,
+            UiAction::CheckForUpdates,
+            true,
+        ),
+        super::UpdateStage::Checking => (
+            format!("Current version v{cur}. Checking GitHub for new releases..."),
+            "Checking...".into(),
+            ButtonStyle::Secondary,
+            UiAction::CheckForUpdates,
+            false,
+        ),
+        super::UpdateStage::UpToDate => (
+            format!("SlimFrames v{cur} is up to date. Update checks remain enabled."),
+            "Check Now".into(),
+            ButtonStyle::Secondary,
+            UiAction::CheckForUpdates,
+            true,
+        ),
+        super::UpdateStage::Available { tag, countdown_secs } => {
+            let msg = match countdown_secs {
+                Some(s) => format!("Current v{cur}. New release {tag} ready (installing in {s}s)."),
+                None => format!("Current v{cur}. New release {tag} is available on GitHub."),
+            };
+            (msg, format!("Update {tag}"), ButtonStyle::Primary, UiAction::InstallUpdateNow, true)
+        }
+        super::UpdateStage::Downloading { tag } => (
+            format!("Current v{cur}. Downloading and verifying {tag}..."),
+            "Downloading...".into(),
+            ButtonStyle::Primary,
+            UiAction::InstallUpdateNow,
+            false,
+        ),
+        super::UpdateStage::WaitingForRecording { tag } => (
+            format!("Current v{cur}. {tag} is ready and will install once recording stops."),
+            "Waiting...".into(),
+            ButtonStyle::Secondary,
+            UiAction::InstallUpdateNow,
+            false,
+        ),
+        super::UpdateStage::Installing { tag } => (
+            format!("Current v{cur}. Installing {tag} and restarting..."),
+            "Installing...".into(),
+            ButtonStyle::Primary,
+            UiAction::InstallUpdateNow,
+            false,
+        ),
+        super::UpdateStage::Error { message } => (
+            format!("Current v{cur}. Update check failed ({message})."),
+            "Retry Check".into(),
+            ButtonStyle::Secondary,
+            UiAction::CheckForUpdates,
+            true,
+        ),
+    }
+}
+
 fn alloc_id(next_id: &mut u64) -> u64 {
     let id = *next_id;
     *next_id += 1;
@@ -1419,5 +1553,7 @@ mod tests {
         assert!(search_items("nvenc").contains(&SettingItem::EncoderBackend));
         assert!(search_items("encoder_preset").contains(&SettingItem::EncoderPreset));
         assert!(search_items("encoder_gpu").contains(&SettingItem::EncoderGpu));
+        assert!(search_items("auto_update").contains(&SettingItem::AutoUpdate));
+        assert!(search_items("github").contains(&SettingItem::AppUpdates));
     }
 }

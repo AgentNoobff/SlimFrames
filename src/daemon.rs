@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -25,10 +26,15 @@ use crate::hotkeys::{Binding, GlobalHotkeys};
 use crate::platform::encoder::{Encoder, PendingFile};
 use crate::platform::sys;
 use crate::tray::{Tray, TrayCommand, TrayState};
-use crate::ui::{SettingsSnapshot, UiEvent, UiHandle};
+use crate::ui::{SettingsSnapshot, UiEvent, UiHandle, UpdateStage, UpdateUiState};
+use crate::update_notice::{NoticeAction, NoticePayload, UpdateNotice};
+use crate::updater::{self, CheckOutcome, ReleaseInfo};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const TIMER_ACTIVE_ID: usize = 1;
+const TIMER_UPDATE_ID: usize = 2;
+const UPDATE_POLL_SECS: u64 = 60;
+const AUTO_UPDATE_COUNTDOWN_SECS: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -50,6 +56,130 @@ enum DaemonEvent {
     JobDone(JobOutcome),
     SessionWake,
     SecondInstance,
+    UpdateChecked {
+        result: Result<CheckOutcome, String>,
+        from_startup: bool,
+        manual: bool,
+    },
+    UpdateStaged {
+        tag: String,
+        result: Result<PathBuf, String>,
+        install_after: bool,
+        from_startup: bool,
+    },
+    NoticeUpdateNow,
+    NoticeDismiss,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        release: ReleaseInfo,
+        staged: Option<PathBuf>,
+        countdown: Option<u8>,
+        dismissed: bool,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        dismissed: bool,
+    },
+    Installing { tag: String },
+    Error { message: String },
+}
+
+struct PollerCtrl {
+    stop: bool,
+    check_now: bool,
+    manual: bool,
+    from_startup: bool,
+}
+
+struct UpdatePoller {
+    ctrl: Arc<(Mutex<PollerCtrl>, Condvar)>,
+    last_check: Arc<Mutex<Option<Instant>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl UpdatePoller {
+    fn start(events: Arc<Mutex<Vec<DaemonEvent>>>, wake: DaemonWake) -> Self {
+        let ctrl = Arc::new((
+            Mutex::new(PollerCtrl {
+                stop: false,
+                check_now: true,
+                manual: false,
+                from_startup: true,
+            }),
+            Condvar::new(),
+        ));
+        let last_check: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let ctrl_ref = ctrl.clone();
+        let last_ref = last_check.clone();
+
+        let handle = thread::Builder::new()
+            .name("github-updater".into())
+            .spawn(move || {
+                let (lock, cvar) = &*ctrl_ref;
+                loop {
+                    let (manual, from_startup) = {
+                        let mut g = lock.lock().unwrap();
+                        while !g.stop && !g.check_now {
+                            let (guard, timeout) = cvar.wait_timeout(g, Duration::from_secs(UPDATE_POLL_SECS)).unwrap();
+                            g = guard;
+                            if timeout.timed_out() && !g.stop {
+                                g.check_now = true;
+                                break;
+                            }
+                        }
+                        if g.stop {
+                            break;
+                        }
+                        g.check_now = false;
+                        let m = std::mem::take(&mut g.manual);
+                        let fs = std::mem::take(&mut g.from_startup);
+                        (m, fs)
+                    };
+
+                    *last_ref.lock().unwrap() = Some(Instant::now());
+                    let result = updater::check_latest_release();
+                    events.lock().unwrap().push(DaemonEvent::UpdateChecked {
+                        result,
+                        from_startup,
+                        manual,
+                    });
+                    wake.wake();
+                }
+            })
+            .ok();
+
+        Self { ctrl, last_check, handle }
+    }
+
+    fn trigger_check(&self, manual: bool, min_gap: Option<Duration>) {
+        if let Some(gap) = min_gap
+            && self.last_check.lock().unwrap().is_some_and(|t| t.elapsed() < gap)
+        {
+            return;
+        }
+        let (lock, cvar) = &*self.ctrl;
+        let mut g = lock.lock().unwrap();
+        g.check_now = true;
+        g.manual |= manual;
+        cvar.notify_all();
+    }
+
+    fn stop(&mut self) {
+        let (lock, cvar) = &*self.ctrl;
+        {
+            let mut g = lock.lock().unwrap();
+            g.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -108,18 +238,24 @@ struct Daemon {
     cached_monitor_handle: Option<isize>,
     hotkey_capture_active: bool,
     timer_running: bool,
+    update_timer_running: bool,
+    update: UpdateState,
+    update_poller: UpdatePoller,
+    update_notice: Arc<UpdateNotice>,
+    tray_open_prompt: Arc<Mutex<Option<NoticePayload>>>,
+    update_downloading_guard: Arc<AtomicBool>,
     should_exit: bool,
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(updated_tag: Option<String>) -> Result<(), String> {
     sys::ensure_per_monitor_dpi();
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let res = run_inner();
+    let res = run_inner(updated_tag);
     unsafe { CoUninitialize() };
     res
 }
 
-fn run_inner() -> Result<(), String> {
+fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
     if !sys::single_instance(config::path()) {
         return Ok(());
     }
@@ -148,13 +284,49 @@ fn run_inner() -> Result<(), String> {
         });
     }
 
+    let update_notice = {
+        let events = events.clone();
+        let wake = wake.clone();
+        Arc::new(UpdateNotice::new(move |action| {
+            let ev = match action {
+                NoticeAction::UpdateNow => DaemonEvent::NoticeUpdateNow,
+                NoticeAction::Dismiss => DaemonEvent::NoticeDismiss,
+            };
+            events.lock().unwrap().push(ev);
+            wake.wake();
+        }))
+    };
+
+    let update_poller = UpdatePoller::start(events.clone(), wake.clone());
+    let tray_open_prompt: Arc<Mutex<Option<NoticePayload>>> = Arc::new(Mutex::new(None));
+
     let tray = {
         let events = events.clone();
         let wake = wake.clone();
-        Tray::new(crate::ICON_RGBA, 64, move |cmd| {
-            events.lock().unwrap().push(DaemonEvent::Tray(cmd));
-            wake.wake();
-        })?
+        let prompt_ref = tray_open_prompt.clone();
+        let notice_ref = update_notice.clone();
+        let ctrl_ref = update_poller.ctrl.clone();
+        let last_ref = update_poller.last_check.clone();
+        Tray::new(
+            crate::ICON_RGBA,
+            64,
+            move |cmd| {
+                events.lock().unwrap().push(DaemonEvent::Tray(cmd));
+                wake.wake();
+            },
+            move || {
+                if let Some(payload) = prompt_ref.lock().unwrap().clone() {
+                    notice_ref.show(payload);
+                }
+                let stale = last_ref.lock().unwrap().is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+                if stale {
+                    let (lock, cvar) = &*ctrl_ref;
+                    let mut g = lock.lock().unwrap();
+                    g.check_now = true;
+                    cvar.notify_all();
+                }
+            },
+        )?
     };
 
     {
@@ -199,6 +371,12 @@ fn run_inner() -> Result<(), String> {
         cached_monitor_handle,
         hotkey_capture_active: false,
         timer_running: false,
+        update_timer_running: false,
+        update: UpdateState::Checking,
+        update_poller,
+        update_notice,
+        tray_open_prompt,
+        update_downloading_guard: Arc::new(AtomicBool::new(false)),
         should_exit: false,
     };
 
@@ -208,6 +386,9 @@ fn run_inner() -> Result<(), String> {
     } else if daemon.hotkeys.is_none() {
         daemon.flash("Global hotkeys unavailable", false);
     }
+    if let Some(tag) = updated_tag {
+        daemon.flash(&format!("Updated to SlimFrames {tag}"), true);
+    }
 
     if daemon.config.auto_replay {
         daemon.start_replay(false);
@@ -216,8 +397,9 @@ fn run_inner() -> Result<(), String> {
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.message == WM_APP_WAKE || (msg.message == WM_TIMER && msg.wParam.0 == TIMER_ACTIVE_ID) {
-            daemon.process_events();
+        let update_tick = msg.message == WM_TIMER && msg.wParam.0 == TIMER_UPDATE_ID;
+        if msg.message == WM_APP_WAKE || (msg.message == WM_TIMER && msg.wParam.0 == TIMER_ACTIVE_ID) || update_tick {
+            daemon.process_events(update_tick);
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -282,11 +464,14 @@ impl Daemon {
         session.shared.outputs.lock().unwrap().file_paused()
     }
 
-    fn process_events(&mut self) {
+    fn process_events(&mut self, update_tick: bool) {
         self.poll_saving();
         self.check_active_session();
         self.reap_finished_jobs();
         self.maybe_reload_config();
+        if update_tick {
+            self.tick_update_countdown();
+        }
 
         let pending: Vec<DaemonEvent> = self.events.lock().unwrap().drain(..).collect();
         for ev in pending {
@@ -301,9 +486,18 @@ impl Daemon {
                 DaemonEvent::JobDone(outcome) => self.handle_job_done(outcome),
                 DaemonEvent::SessionWake => self.check_active_session(),
                 DaemonEvent::SecondInstance => self.open_or_focus_settings(),
+                DaemonEvent::UpdateChecked { result, from_startup, manual } => {
+                    self.handle_update_checked(result, from_startup, manual);
+                }
+                DaemonEvent::UpdateStaged { tag, result, install_after, from_startup } => {
+                    self.handle_update_staged(&tag, result, install_after, from_startup);
+                }
+                DaemonEvent::NoticeUpdateNow => self.install_update_now(),
+                DaemonEvent::NoticeDismiss => self.dismiss_update_notice(),
             }
         }
 
+        self.maybe_resume_pending_auto_update();
         self.sync_tray_and_timer();
     }
 
@@ -371,11 +565,22 @@ impl Daemon {
             TrayCommand::OpenFolder => sys::open_folder(&self.config.output_dir),
             TrayCommand::OpenSettings => self.open_or_focus_settings(),
             TrayCommand::ReloadConfig => self.reload_config(),
+            TrayCommand::UpdateAction => match &self.update {
+                UpdateState::Available { .. } | UpdateState::Error { .. } => self.install_update_now(),
+                _ => self.request_manual_update_check(),
+            },
+            TrayCommand::ToggleAutoUpdate => {
+                let next = !self.config.auto_update;
+                let msg = if next { "Auto update on" } else { "Auto update off" }.to_owned();
+                self.apply_tray_setting(|c| c.auto_update = next, msg);
+                self.on_auto_update_toggled();
+            }
             TrayCommand::Exit => self.should_exit = true,
         }
     }
 
     fn open_or_focus_settings(&mut self) {
+        self.update_poller.trigger_check(false, Some(Duration::from_secs(10)));
         if let Some(ui) = &self.ui {
             ui.focus();
             return;
@@ -415,6 +620,8 @@ impl Daemon {
                 self.last_ui_snapshot = None;
             }
             UiEvent::OpenOutputFolder => sys::open_folder(&self.config.output_dir),
+            UiEvent::CheckForUpdates => self.request_manual_update_check(),
+            UiEvent::InstallUpdateNow => self.install_update_now(),
             UiEvent::SetHotkeyCapture(active) => {
                 if self.hotkey_capture_active == active {
                     return;
@@ -456,6 +663,9 @@ impl Daemon {
                 let prev = std::mem::replace(&mut self.config, next);
                 if self.config == prev {
                     return;
+                }
+                if self.config.auto_update != prev.auto_update {
+                    self.on_auto_update_toggled();
                 }
                 if self.config.source != prev.source {
                     self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
@@ -525,6 +735,7 @@ impl Daemon {
             probe_report,
             recording_locked: self.is_recording(),
             hotkey_error,
+            update: self.update_ui_state(),
         }
     }
 
@@ -938,6 +1149,395 @@ impl Daemon {
         }
     }
 
+    fn request_manual_update_check(&mut self) {
+        if matches!(self.update, UpdateState::Downloading { .. } | UpdateState::Installing { .. }) {
+            return;
+        }
+        if let UpdateState::Available { release, .. } = &self.update {
+            let tag = release.tag.clone();
+            if let Some(payload) = self.build_notice_payload() {
+                self.update_notice.show(payload);
+            }
+            self.flash(&format!("Update {tag} is available"), true);
+            return;
+        }
+        self.update = UpdateState::Checking;
+        self.update_poller.trigger_check(true, None);
+    }
+
+    fn handle_update_checked(&mut self, result: Result<CheckOutcome, String>, from_startup: bool, manual: bool) {
+        match result {
+            Ok(CheckOutcome::UpToDate { .. }) => {
+                if !matches!(self.update, UpdateState::Downloading { .. } | UpdateState::Installing { .. }) {
+                    self.update = UpdateState::UpToDate;
+                    if manual {
+                        self.flash(&format!("SlimFrames v{} is up to date", updater::current_version_str()), false);
+                    }
+                }
+            }
+            Ok(CheckOutcome::UpdateAvailable(release)) => {
+                let same_tag = match &self.update {
+                    UpdateState::Available { release: cur, .. }
+                    | UpdateState::Downloading { release: cur, .. } => cur.tag == release.tag,
+                    UpdateState::Installing { tag } => *tag == release.tag,
+                    _ => false,
+                };
+                if same_tag {
+                    if manual && let Some(payload) = self.build_notice_payload() {
+                        self.update_notice.show(payload);
+                    }
+                    return;
+                }
+
+                if self.config.auto_update {
+                    if from_startup {
+                        self.flash(&format!("Updating to SlimFrames {}...", release.tag), false);
+                        self.start_download(release, true, true, false);
+                    } else {
+                        self.start_download(release, true, false, false);
+                        if let Some(payload) = self.build_notice_payload() {
+                            self.update_notice.show(payload);
+                        }
+                    }
+                } else {
+                    self.update = UpdateState::Available {
+                        release,
+                        staged: None,
+                        countdown: None,
+                        dismissed: false,
+                    };
+                    if let Some(payload) = self.build_notice_payload() {
+                        self.update_notice.show(payload);
+                    }
+                }
+            }
+            Err(message) => {
+                let keep_existing = matches!(
+                    self.update,
+                    UpdateState::Available { .. } | UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+                );
+                if !keep_existing {
+                    self.update = UpdateState::Error { message: message.clone() };
+                    if manual {
+                        self.flash(&format!("Update check failed: {message}"), false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_download(&mut self, release: ReleaseInfo, install_after: bool, from_startup: bool, dismissed: bool) {
+        if self.update_downloading_guard.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tag = release.tag.clone();
+        self.update = UpdateState::Downloading {
+            release: release.clone(),
+            dismissed,
+        };
+        let events = self.events.clone();
+        let wake = self.wake.clone();
+        let guard = self.update_downloading_guard.clone();
+        self.spawn_job(move || {
+            let result = updater::download_and_stage(&release);
+            guard.store(false, Ordering::Release);
+            events.lock().unwrap().push(DaemonEvent::UpdateStaged {
+                tag,
+                result,
+                install_after,
+                from_startup,
+            });
+            wake.wake();
+        });
+    }
+
+    fn handle_update_staged(&mut self, tag: &str, result: Result<PathBuf, String>, install_after: bool, from_startup: bool) {
+        let (release, dismissed) = match std::mem::replace(&mut self.update, UpdateState::Idle) {
+            UpdateState::Downloading { release, dismissed, .. } if release.tag == tag => (release, dismissed),
+            other => {
+                self.update = other;
+                return;
+            }
+        };
+
+        match result {
+            Ok(staged) => {
+                let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+                if install_after && !dismissed && from_startup && !busy {
+                    self.update = UpdateState::Available {
+                        release,
+                        staged: Some(staged.clone()),
+                        countdown: None,
+                        dismissed: false,
+                    };
+                    self.perform_update(&staged, tag);
+                    return;
+                }
+
+                let countdown = if install_after && !dismissed && !busy {
+                    Some(AUTO_UPDATE_COUNTDOWN_SECS)
+                } else {
+                    None
+                };
+                self.update = UpdateState::Available {
+                    release,
+                    staged: Some(staged),
+                    countdown,
+                    dismissed,
+                };
+                if !dismissed && let Some(payload) = self.build_notice_payload() {
+                    self.update_notice.show(payload);
+                }
+            }
+            Err(message) => {
+                self.update = UpdateState::Available {
+                    release,
+                    staged: None,
+                    countdown: None,
+                    dismissed,
+                };
+                if !from_startup || !dismissed {
+                    self.flash(&format!("Update download failed: {message}"), false);
+                }
+                if !dismissed && let Some(payload) = self.build_notice_payload() {
+                    self.update_notice.show(payload);
+                }
+            }
+        }
+    }
+
+    fn install_update_now(&mut self) {
+        if self.is_recording() || matches!(self.rec, RecState::Saving(_)) {
+            self.flash("Stop recording before installing update", false);
+            if let UpdateState::Available { countdown, dismissed, .. } = &mut self.update {
+                *countdown = None;
+                *dismissed = false;
+            }
+            if let Some(payload) = self.build_notice_payload() {
+                self.update_notice.show(payload);
+            }
+            return;
+        }
+
+        match &mut self.update {
+            UpdateState::Available { release, staged: Some(staged), .. } => {
+                let staged = staged.clone();
+                let tag = release.tag.clone();
+                self.perform_update(&staged, &tag);
+            }
+            UpdateState::Available { release, staged: None, .. } => {
+                let release = release.clone();
+                self.start_download(release, true, true, false);
+                if let Some(payload) = self.build_notice_payload() {
+                    self.update_notice.show(payload);
+                }
+            }
+            UpdateState::Error { .. } => self.request_manual_update_check(),
+            _ => {}
+        }
+    }
+
+    fn dismiss_update_notice(&mut self) {
+        match &mut self.update {
+            UpdateState::Available { countdown, dismissed, .. } => {
+                *countdown = None;
+                *dismissed = true;
+            }
+            UpdateState::Downloading { dismissed, .. } => {
+                *dismissed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_auto_update_toggled(&mut self) {
+        let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+        if self.config.auto_update {
+            let mut show_notice = false;
+            let mut download_release = None;
+            match &mut self.update {
+                UpdateState::Available { staged: Some(_), countdown, dismissed, .. } => {
+                    *dismissed = false;
+                    if !busy {
+                        *countdown = Some(AUTO_UPDATE_COUNTDOWN_SECS);
+                        show_notice = true;
+                    }
+                }
+                UpdateState::Available { release, staged: None, .. } => {
+                    download_release = Some(release.clone());
+                }
+                _ => {}
+            }
+            if let Some(release) = download_release {
+                self.start_download(release, true, false, false);
+            } else if show_notice && let Some(payload) = self.build_notice_payload() {
+                self.update_notice.show(payload);
+            }
+        } else {
+            let mut updated = false;
+            if let UpdateState::Available { countdown, .. } = &mut self.update {
+                *countdown = None;
+                updated = true;
+            }
+            if updated && let Some(payload) = self.build_notice_payload() {
+                self.update_notice.update_if_visible(payload);
+            }
+        }
+    }
+
+    fn tick_update_countdown(&mut self) {
+        let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+        let mut trigger_install: Option<(PathBuf, String)> = None;
+        if let UpdateState::Available { release, staged, countdown, dismissed } = &mut self.update {
+            if let Some(rem) = countdown {
+                if !self.config.auto_update || *dismissed {
+                    *countdown = None;
+                } else if busy {
+                    *countdown = None;
+                } else if *rem <= 1 {
+                    if let Some(path) = staged.clone() {
+                        *countdown = None;
+                        trigger_install = Some((path, release.tag.clone()));
+                    }
+                } else {
+                    *rem -= 1;
+                }
+            }
+        }
+        if let Some((path, tag)) = trigger_install {
+            self.perform_update(&path, &tag);
+        } else if let Some(payload) = self.build_notice_payload() {
+            self.update_notice.update_if_visible(payload);
+        }
+    }
+
+    fn maybe_resume_pending_auto_update(&mut self) {
+        if !self.config.auto_update || self.is_recording() || matches!(self.rec, RecState::Saving(_)) {
+            return;
+        }
+        let mut started = false;
+        if let UpdateState::Available { staged: Some(_), countdown, dismissed, .. } = &mut self.update
+            && countdown.is_none()
+            && !*dismissed
+        {
+            *countdown = Some(5);
+            started = true;
+        }
+        if started && let Some(payload) = self.build_notice_payload() {
+            self.update_notice.show(payload);
+        }
+    }
+
+    fn perform_update(&mut self, staged: &Path, tag: &str) {
+        let prev = std::mem::replace(&mut self.update, UpdateState::Installing { tag: tag.to_owned() });
+        self.update_notice.close();
+        match updater::launch_apply_helper(staged, tag) {
+            Ok(()) => {
+                self.flash(&format!("Updating to SlimFrames {tag}..."), false);
+                self.should_exit = true;
+            }
+            Err(err) => {
+                self.update = match prev {
+                    UpdateState::Available { release, staged, .. } => UpdateState::Available {
+                        release,
+                        staged,
+                        countdown: None,
+                        dismissed: false,
+                    },
+                    _ => UpdateState::Error { message: err.clone() },
+                };
+                self.flash(&format!("Update failed: {err}"), false);
+                if let Some(payload) = self.build_notice_payload() {
+                    self.update_notice.show(payload);
+                }
+            }
+        }
+    }
+
+    fn build_notice_payload(&self) -> Option<NoticePayload> {
+        let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+        let cur = updater::current_version_str();
+        match &self.update {
+            UpdateState::Available { release, countdown, .. } => {
+                let title = format!("SlimFrames {} Available", release.tag);
+                let body = if busy {
+                    format!("Downloaded {} (you are on v{cur}). Will install once recording stops.", release.tag)
+                } else if let Some(secs) = countdown {
+                    format!("New GitHub release ready. Updating automatically in {secs}s...")
+                } else {
+                    format!("A new release is out on GitHub (you are on v{cur}).")
+                };
+                Some(NoticePayload {
+                    title,
+                    body,
+                    primary_label: if busy { "Waiting...".into() } else { "Update Now".into() },
+                    primary_enabled: !busy,
+                    secondary_label: if countdown.is_some() { "Later".into() } else { "Dismiss".into() },
+                })
+            }
+            UpdateState::Downloading { release, .. } => Some(NoticePayload {
+                title: format!("SlimFrames {} Available", release.tag),
+                body: format!("Downloading and verifying release from GitHub (current v{cur})..."),
+                primary_label: "Downloading...".into(),
+                primary_enabled: false,
+                secondary_label: "Dismiss".into(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn tray_prompt_payload(&self) -> Option<NoticePayload> {
+        match &self.update {
+            UpdateState::Available { .. } => self.build_notice_payload(),
+            _ => None,
+        }
+    }
+
+    fn tray_update_item(&self) -> (String, bool) {
+        let cur = updater::current_version_str();
+        let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+        match &self.update {
+            UpdateState::Idle | UpdateState::UpToDate => (format!("Check for Updates (v{cur})"), true),
+            UpdateState::Checking => (format!("Checking for Updates (v{cur})..."), false),
+            UpdateState::Available { release, .. } => {
+                if busy {
+                    (format!("Update {} Ready (Stop Recording First)", release.tag), false)
+                } else {
+                    (format!("Update Available: {} (Click to Update)", release.tag), true)
+                }
+            }
+            UpdateState::Downloading { release, .. } => (format!("Downloading {}...", release.tag), false),
+            UpdateState::Installing { tag } => (format!("Installing {tag}..."), false),
+            UpdateState::Error { .. } => (format!("Update Check Failed - Retry (v{cur})"), true),
+        }
+    }
+
+    fn update_ui_state(&self) -> UpdateUiState {
+        let busy = self.is_recording() || matches!(self.rec, RecState::Saving(_));
+        let stage = match &self.update {
+            UpdateState::Idle => UpdateStage::Idle,
+            UpdateState::Checking => UpdateStage::Checking,
+            UpdateState::UpToDate => UpdateStage::UpToDate,
+            UpdateState::Available { release, countdown, .. } => {
+                if busy {
+                    UpdateStage::WaitingForRecording { tag: release.tag.clone() }
+                } else {
+                    UpdateStage::Available {
+                        tag: release.tag.clone(),
+                        countdown_secs: *countdown,
+                    }
+                }
+            }
+            UpdateState::Downloading { release, .. } => UpdateStage::Downloading { tag: release.tag.clone() },
+            UpdateState::Installing { tag } => UpdateStage::Installing { tag: tag.clone() },
+            UpdateState::Error { message, .. } => UpdateStage::Error { message: message.clone() },
+        };
+        UpdateUiState {
+            current_version: updater::current_version_str().to_owned(),
+            stage,
+        }
+    }
+
     fn sync_tray_and_timer(&mut self) {
         let active = matches!(self.rec, RecState::Active { .. });
         if active && !self.timer_running {
@@ -948,10 +1548,22 @@ impl Daemon {
             self.timer_running = false;
         }
 
+        let countdown_active = matches!(self.update, UpdateState::Available { countdown: Some(_), .. });
+        if countdown_active && !self.update_timer_running {
+            let _ = unsafe { SetTimer(Some(self.hwnd), TIMER_UPDATE_ID, 1000, None) };
+            self.update_timer_running = true;
+        } else if !countdown_active && self.update_timer_running {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_UPDATE_ID) };
+            self.update_timer_running = false;
+        }
+
+        *self.tray_open_prompt.lock().unwrap() = self.tray_prompt_payload();
+
         let recording = self.is_recording();
         let replay = self.is_replaying();
         let paused = self.is_paused();
         let status_text = self.current_status_text();
+        let (update_label, update_enabled) = self.tray_update_item();
         let probe_report = crate::platform::encoder::current_probe_report(
             self.cached_monitor_handle,
             self.config.encoder_backend,
@@ -976,6 +1588,9 @@ impl Daemon {
             audio_tracks: self.config.audio_tracks,
             game_capture: self.config.game_capture,
             game_capture_small_windows: self.config.game_capture_small_windows,
+            update_label,
+            update_enabled,
+            auto_update: self.config.auto_update,
         });
 
         if let Some(ui) = &self.ui {
@@ -988,6 +1603,8 @@ impl Daemon {
     }
 
     fn shutdown(&mut self) {
+        self.update_poller.stop();
+        self.update_notice.close();
         if let Some(ui) = self.ui.take() {
             ui.close();
         }
@@ -998,6 +1615,10 @@ impl Daemon {
         if self.timer_running {
             let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_ACTIVE_ID) };
             self.timer_running = false;
+        }
+        if self.update_timer_running {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_UPDATE_ID) };
+            self.update_timer_running = false;
         }
         let _ = self.config.save();
         self.config_mtime = config_mtime();

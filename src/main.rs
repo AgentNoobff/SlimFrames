@@ -9,6 +9,8 @@ mod media;
 mod mp4;
 mod tray;
 mod ui;
+mod update_notice;
+mod updater;
 mod win;
 use win as platform;
 
@@ -29,8 +31,17 @@ fn main() {
             }
         });
     }
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        if let Err(e) = updater::run_apply_update(&args[2..]) {
+            platform::sys::flash(&format!("Update failed: {e}"), false);
+            std::thread::sleep(Duration::from_secs(3));
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
 
-    if let Err(e) = daemon::run() {
+    let updated_tag = updater::cleanup_after_startup(&args);
+    if let Err(e) = daemon::run(updated_tag) {
         platform::sys::flash(&format!("SlimFrames failed: {e}"), false);
         std::thread::sleep(Duration::from_secs(2));
         std::process::exit(1);

@@ -54,6 +54,10 @@ pub enum UiAction {
     OpenOutputDir,
     ToggleFlashHud,
     ToggleToast,
+    ToggleAutoUpdate,
+    CheckForUpdates,
+    InstallUpdateNow,
+    DismissUpdateBanner,
 
     SetSourceKindDisplay,
     SetSourceKindWindow,

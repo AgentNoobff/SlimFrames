@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::config::{AudioTracks, GameCaptureMode, Quality, VideoCodec};
 use crate::platform::encoder::CodecSupport;
@@ -25,10 +25,12 @@ pub enum TrayCommand {
     OpenFolder,
     OpenSettings,
     ReloadConfig,
+    UpdateAction,
+    ToggleAutoUpdate,
     Exit,
 }
 
-const ITEMS: [(&str, TrayCommand, bool); 27] = [
+const ITEMS: [(&str, TrayCommand, bool); 29] = [
     ("save_replay", TrayCommand::SaveReplay, false),
     ("record", TrayCommand::ToggleRecording, false),
     ("pause", TrayCommand::TogglePause, false),
@@ -55,6 +57,8 @@ const ITEMS: [(&str, TrayCommand, bool); 27] = [
     ("open_folder", TrayCommand::OpenFolder, false),
     ("open_settings", TrayCommand::OpenSettings, false),
     ("reload_config", TrayCommand::ReloadConfig, false),
+    ("update_action", TrayCommand::UpdateAction, false),
+    ("auto_update", TrayCommand::ToggleAutoUpdate, true),
     ("exit", TrayCommand::Exit, false),
 ];
 
@@ -75,11 +79,15 @@ pub struct TrayState {
     pub audio_tracks: AudioTracks,
     pub game_capture: GameCaptureMode,
     pub game_capture_small_windows: bool,
+    pub update_label: String,
+    pub update_enabled: bool,
+    pub auto_update: bool,
 }
 
 pub struct Tray {
     icon: TrayIcon,
     status: MenuItem,
+    update_action: MenuItem,
     save_replay: MenuItem,
     record: MenuItem,
     pause: MenuItem,
@@ -103,6 +111,7 @@ pub struct Tray {
     game_all_games: CheckMenuItem,
     game_off: CheckMenuItem,
     game_small_windows: CheckMenuItem,
+    auto_update: CheckMenuItem,
     checks_dirty: Arc<AtomicBool>,
     idle_icon: Icon,
     recording_icon: Icon,
@@ -116,10 +125,12 @@ impl Tray {
         rgba: &[u8],
         size: u32,
         on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
+        on_open: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let item = |id: &str, text: &str, enabled: bool| MenuItem::with_id(id, text, enabled, None);
         let check = |id: &str, text: &str, enabled: bool, checked: bool| CheckMenuItem::with_id(id, text, enabled, checked, None);
         let status = item("status", "SlimFrames", false);
+        let update_action = item("update_action", "Check for Updates", true);
         let save_replay = item("save_replay", "Save Replay", false);
         let record = item("record", "Start Recording", true);
         let pause = item("pause", "Pause Recording", false);
@@ -192,11 +203,13 @@ impl Tray {
         let open_folder = item("open_folder", "Open Output Folder", true);
         let open_settings = item("open_settings", "Settings...", true);
         let reload_config = item("reload_config", "Reload Settings", true);
+        let auto_update = check("auto_update", "Auto Update", true, true);
         let exit = item("exit", "Exit", true);
 
         let menu = Menu::new();
         menu.append_items(&[
             &status,
+            &update_action,
             &PredefinedMenuItem::separator(),
             &save_replay,
             &record,
@@ -212,6 +225,7 @@ impl Tray {
             &open_folder,
             &open_settings,
             &reload_config,
+            &auto_update,
             &PredefinedMenuItem::separator(),
             &exit,
         ])
@@ -237,10 +251,21 @@ impl Tray {
                 on_command(*command);
             }
         })));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left | MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                on_open();
+            }
+        }));
 
         Ok(Self {
             icon,
             status,
+            update_action,
             save_replay,
             record,
             pause,
@@ -264,6 +289,7 @@ impl Tray {
             game_all_games,
             game_off,
             game_small_windows,
+            auto_update,
             checks_dirty,
             idle_icon,
             recording_icon,
@@ -281,6 +307,8 @@ impl Tray {
             return;
         }
         self.status.set_text(&state.status_text);
+        self.update_action.set_text(&state.update_label);
+        self.update_action.set_enabled(state.update_enabled);
 
         self.save_replay.set_text(format_hotkey_label("Save Replay", state.save_hotkey.as_deref()));
         self.save_replay.set_enabled(state.replay);
@@ -347,6 +375,7 @@ impl Tray {
         self.game_all_games.set_checked(state.game_capture == GameCaptureMode::AllGames);
         self.game_off.set_checked(state.game_capture == GameCaptureMode::Off);
         self.game_small_windows.set_checked(state.game_capture_small_windows);
+        self.auto_update.set_checked(state.auto_update);
     }
 }
 

@@ -129,6 +129,7 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `region` | `null` | Optional crop rectangle (`{"x", "y", "width", "height"}`) |
 | `flash_hud` | `true` | Show the capture-excluded status pill |
 | `toast_notifications` | `false` | Show Windows toast notifications on save |
+| `auto_update` | `true` | Automatically download and install new releases from GitHub |
 | `hotkeys` | `Alt+H`, `Ctrl+Alt+R`, `Ctrl+Alt+P` | Global shortcuts for `save_replay`, `record`, `pause`, and `replay` |
 
 ## Game Capture and Performance Settings

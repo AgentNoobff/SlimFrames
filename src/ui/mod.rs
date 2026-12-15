@@ -62,18 +62,40 @@ const TIMER_ANIM_ID: usize = 1;
 const TIMER_CARET_ID: usize = 2;
 const TIMER_DEBOUNCE_ID: usize = 3;
 
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum UpdateStage {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available { tag: String, countdown_secs: Option<u8> },
+    Downloading { tag: String },
+    WaitingForRecording { tag: String },
+    Installing { tag: String },
+    Error { message: String },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct UpdateUiState {
+    pub current_version: String,
+    pub stage: UpdateStage,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct SettingsSnapshot {
     pub config: Config,
     pub probe_report: EncoderProbeReport,
     pub recording_locked: bool,
     pub hotkey_error: Option<String>,
+    pub update: UpdateUiState,
 }
 
 pub enum UiEvent {
     ApplyConfig(Config),
     SetHotkeyCapture(bool),
     OpenOutputFolder,
+    CheckForUpdates,
+    InstallUpdateNow,
     Closed,
 }
 
@@ -188,6 +210,7 @@ struct WindowState {
     caret_timer: bool,
     debounce_deadline: Option<Instant>,
     banner: Option<(String, bool, Instant)>,
+    update_banner_dismissed: bool,
 
     layout: Option<LayoutResult>,
 }
@@ -206,6 +229,10 @@ fn run_ui_thread(
         probe_report: EncoderProbeReport::default(),
         recording_locked: false,
         hotkey_error: None,
+        update: UpdateUiState {
+            current_version: crate::updater::current_version_str().to_owned(),
+            stage: UpdateStage::Idle,
+        },
     });
 
     let res = create_settings_window(init_snap, pending_sync, Box::new(on_event), Box::new(wake));
@@ -364,6 +391,7 @@ fn create_settings_window(
         caret_timer: false,
         debounce_deadline: None,
         banner: None,
+        update_banner_dismissed: false,
         layout: None,
     });
     st.sync_text_boxes_from_draft(true);
@@ -628,6 +656,8 @@ impl WindowState {
             hovered_id: self.hovered_id,
             scroll_y: self.scroll_y,
             banner: banner_pair.as_ref(),
+            update: &self.snapshot.update,
+            update_banner_dismissed: self.update_banner_dismissed,
             toggle_anim: &|id, target| match anims.get(&id) {
                 Some((_, v)) => *v,
                 None => if target { 1.0 } else { 0.0 },
@@ -762,6 +792,23 @@ impl WindowState {
             UiAction::ToggleToast => {
                 self.draft.toast_notifications = self.flip_toggle(self.draft.toast_notifications);
                 self.emit_apply_now();
+            }
+            UiAction::ToggleAutoUpdate => {
+                self.draft.auto_update = self.flip_toggle(self.draft.auto_update);
+                self.emit_apply_now();
+            }
+            UiAction::CheckForUpdates => {
+                self.update_banner_dismissed = false;
+                (self.on_event)(UiEvent::CheckForUpdates);
+                (self.wake)();
+            }
+            UiAction::InstallUpdateNow => {
+                self.update_banner_dismissed = false;
+                (self.on_event)(UiEvent::InstallUpdateNow);
+                (self.wake)();
+            }
+            UiAction::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
             }
             UiAction::SetSourceKindDisplay => {
                 self.source_mode = SourceTabMode::Display;
@@ -1216,6 +1263,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.draft = snap.config.clone();
                     st.sync_text_boxes_from_draft(false);
                 }
+                if let (
+                    UpdateStage::Available { tag: next_tag, .. },
+                    old_stage,
+                ) = (&snap.update.stage, &st.snapshot.update.stage)
+                {
+                    let same_tag = matches!(old_stage, UpdateStage::Available { tag, .. } if tag == next_tag);
+                    if !same_tag {
+                        st.update_banner_dismissed = false;
+                    }
+                }
                 if let Some(err) = &snap.hotkey_error {
                     st.banner = Some((err.clone(), true, Instant::now()));
                 }
@@ -1225,10 +1282,12 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_APP_FOCUS => {
+            st.update_banner_dismissed = false;
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
+            st.invalidate();
             LRESULT(0)
         }
         WM_TIMER => {

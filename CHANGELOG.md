@@ -2,6 +2,18 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.4.1] - 2026-12-16
+
+### Added
+
+- Automatic GitHub release updater (`auto_update` enabled by default) using WinHTTP, SHA-256 verification via Windows CNG BCrypt, ZIP extraction, and detached self-replacement (`--apply-update`)
+- Persistent, capture-excluded desktop update notification card with `Update Now` and dismiss actions
+- Tray menu update item, `Auto Update` toggle, and Settings GUI update prompt banner and `General` controls
+
+### Fixed
+
+- Added automatic fallback from `av1C` to raw sequence header OBU in `Mp4::open` when older Windows Media Foundation `IMFSinkWriter` builds reject `av1C` blobs
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

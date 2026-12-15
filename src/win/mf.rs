@@ -2087,6 +2087,27 @@ impl Mp4 {
         container: &GUID,
         fragmented: bool,
     ) -> Result<Self> {
+        match Self::open_with_video(path, video, audio, start, container, fragmented) {
+            Ok(mp4) => Ok(mp4),
+            Err(err) => {
+                if let Some(fallback) = av1_raw_obu_fallback_type(video)
+                    && let Ok(mp4) = Self::open_with_video(path, &fallback, audio, start, container, fragmented)
+                {
+                    return Ok(mp4);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn open_with_video(
+        path: &Path,
+        video: &IMFMediaType,
+        audio: &[IMFMediaType],
+        start: i64,
+        container: &GUID,
+        fragmented: bool,
+    ) -> Result<Self> {
         let media = Media::start()?;
         unsafe {
             let mut attributes = None;
@@ -2159,6 +2180,29 @@ impl Mp4 {
     /// Finalizes a regular non-fragmented replay MP4 in one pass without `defragment` or `sync_data()`.
     pub fn finish_replay(self) -> Result<()> {
         unsafe { self.writer.Finalize() }
+    }
+}
+
+/// Older `mfmp4srcsnk.dll` builds expect the raw sequence header OBU instead of an `av1C` box
+/// in `MF_MT_MPEG_SEQUENCE_HEADER`.
+fn av1_raw_obu_fallback_type(video: &IMFMediaType) -> Option<IMFMediaType> {
+    unsafe {
+        if video.GetGUID(&MF_MT_SUBTYPE).ok()? != MFVideoFormat_AV1 {
+            return None;
+        }
+        let len = video.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()? as usize;
+        if len <= 4 {
+            return None;
+        }
+        let mut blob = vec![0u8; len];
+        video.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None).ok()?;
+        if blob[0] != 0x81 {
+            return None;
+        }
+        let fallback = MFCreateMediaType().ok()?;
+        video.CopyAllItems(&fallback).ok()?;
+        fallback.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &blob[4..]).ok()?;
+        Some(fallback)
     }
 }
 
@@ -2469,7 +2513,27 @@ mod tests {
             }
         }
         eprintln!("IMFSinkWriter AV1 muxing accepted: {passed_with:?}");
-        assert_eq!(passed_with, Some("av1c"), "expected av1C in MF_MT_MPEG_SEQUENCE_HEADER to mux cleanly");
+        assert!(
+            matches!(passed_with, Some("av1c" | "raw_obu")),
+            "expected av1C or raw sequence OBU in MF_MT_MPEG_SEQUENCE_HEADER to mux cleanly, got {passed_with:?}"
+        );
+
+        let fallback_path = std::env::temp_dir().join(format!("slimframes-av1-fallback-{}.mp4", std::process::id()));
+        let out_type = build_encoded_video_type(
+            VideoCodec::AV1,
+            (64, 64),
+            30,
+            1_000_000,
+            Some(default_mpeg2_profile(VideoCodec::AV1)),
+            &av1c,
+        )
+        .unwrap();
+        let mp4 = Mp4::create_replay(&fallback_path, &out_type, &[], 0).expect("Mp4 opens AV1 with av1C or raw OBU fallback");
+        mp4.write(Stream::Video, &packet).unwrap();
+        mp4.finish_replay().unwrap();
+        let bytes = std::fs::read(&fallback_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&fallback_path);
+        assert!(bytes.windows(4).any(|w| w == b"av01") && bytes.windows(4).any(|w| w == b"av1C"));
     }
 
     #[test]

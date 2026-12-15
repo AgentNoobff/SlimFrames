@@ -406,6 +406,8 @@ pub struct Config {
     pub flash_hud: bool,
     /// Show Windows Action Center toast notifications when clips/recordings save.
     pub toast_notifications: bool,
+    /// Automatically download and install new GitHub releases on startup and while running.
+    pub auto_update: bool,
     pub hotkeys: Hotkeys,
     /// The last recording started, repaired at start-up if SlimFrames stopped while writing it.
     pub last_recording: Option<PathBuf>,
@@ -447,6 +449,7 @@ impl Default for Config {
             region: None,
             flash_hud: true,
             toast_notifications: false,
+            auto_update: true,
             hotkeys: Hotkeys::default(),
             last_recording: None,
             last_recording_on_disk: None,
@@ -934,6 +937,11 @@ Example C - Smaller replay and recording files
   Options            true or false
   Default            false
 
+"auto_update"
+  What it does       Automatically downloads and installs new releases from GitHub on startup and while running (update checks stay on).
+  Options            true or false
+  Default            true
+
 "hotkeys"
   What it does       Global keyboard shortcuts. Set any action to null to disable that shortcut.
   Fields
@@ -1001,6 +1009,9 @@ mod tests {
         assert!(cfg.system_audio);
         assert!(!cfg.mic);
         assert_eq!(cfg.audio_tracks, AudioTracks::Mixed);
+        assert!(cfg.flash_hud);
+        assert!(!cfg.toast_notifications);
+        assert!(cfg.auto_update);
         assert_eq!(cfg.hotkeys.save_replay.as_deref(), Some("Alt+H"));
         assert_eq!(cfg.hotkeys.record.as_deref(), Some("Ctrl+Alt+R"));
     }

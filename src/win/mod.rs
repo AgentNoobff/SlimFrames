@@ -9,6 +9,7 @@ mod duplication;
 pub mod encoder;
 pub mod hook;
 pub mod hotkeys;
+pub mod http;
 mod mf;
 mod nvenc;
 mod qsv;
