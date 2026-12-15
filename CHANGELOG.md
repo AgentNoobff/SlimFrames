@@ -2,6 +2,14 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- Native Direct2D Settings window accessible from the tray menu with search, hotkey capture, monitor and window source selection, audio device pickers, and an interactive region selection overlay
+- DirectX and OpenGL game capture hook (`crates/hook`) with shared GPU texture IPC, anti-cheat safety filters, and seamless fallback to Desktop Duplication on Alt+Tab
+- Intel Quick Sync Video (QSV VDEnc) hardware encoding path alongside Media Foundation
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

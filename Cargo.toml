@@ -1,6 +1,6 @@
 [package]
 name = "slimframes"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight headless Windows screen recorder and instant replay daemon (low-overhead OBS and ShadowPlay alternative)"
