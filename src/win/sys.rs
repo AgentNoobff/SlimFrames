@@ -14,6 +14,83 @@ pub fn local_time() -> [u32; 6] {
     [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond].map(u32::from)
 }
 
+/// Enables Per-Monitor V2 DPI awareness when not already set by the executable manifest.
+pub fn ensure_per_monitor_dpi() {
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+fn personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut val = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut val).cast()),
+            Some(&mut size),
+        )
+    };
+    err.is_ok().then_some(val)
+}
+
+pub fn system_uses_light_theme() -> bool {
+    personalize_dword(windows::core::w!("AppsUseLightTheme")).is_some_and(|v| v != 0)
+}
+
+pub fn transparency_enabled() -> bool {
+    personalize_dword(windows::core::w!("EnableTransparency")).is_none_or(|v| v != 0)
+}
+
+/// Opens the native Windows Explorer folder picker initialized to `initial`.
+pub fn pick_folder(owner: isize, initial: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::HSTRING;
+
+    struct StaGuard(bool);
+    impl Drop for StaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let _sta = StaGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok());
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).ok()?;
+        if initial.is_dir() {
+            let folder = HSTRING::from(initial.as_os_str());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&folder, None) {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        let owner_hwnd = (owner != 0).then_some(HWND(owner as *mut _));
+        if dialog.Show(owner_hwnd).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path
+    }
+}
+
 /// Release builds use the GUI subsystem and reattach to the parent console for `--selftest`.
 pub fn attach_console() {
     #[link(name = "kernel32")]
@@ -90,24 +167,6 @@ fn fs_ensure_and_open(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let _ = explorer().raw_arg(quoted(dir)).spawn();
     Ok(())
-}
-
-/// Opens `path` in the default associated editor, falling back to Notepad if none is registered.
-pub fn open_file(path: &Path) {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, PCWSTR, w};
-
-    let path = path.to_path_buf();
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let hpath = HSTRING::from(path.as_os_str());
-        let res = ShellExecuteW(None, w!("open"), &hpath, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        if res.0 as isize <= 32 {
-            let _ = Command::new("notepad.exe").arg(&path).spawn();
-        }
-    });
 }
 
 fn explorer() -> Command {

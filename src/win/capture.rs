@@ -13,23 +13,26 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromWindow,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetMessageW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, MSG, MsgWaitForMultipleObjectsEx, MWMO_ALERTABLE, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, SetTimer, TranslateMessage, WM_QUIT,
-    WM_TIMER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    DestroyIcon, DispatchMessageW, GCLP_HICON, GCLP_HICONSM, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE,
+    GetClassLongPtrW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, MSG, MsgWaitForMultipleObjectsEx, MWMO_ALERTABLE, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    SetTimer, TranslateMessage, WM_GETICON, WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::Interface;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -83,20 +86,269 @@ pub fn list_sources() -> Vec<Source> {
     out
 }
 
+#[derive(Clone, Debug)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub is_primary: bool,
+    pub hmonitor: isize,
+    pub rect: [i32; 4],
+    pub dpi: u32,
+    pub refresh_hz: u32,
+    pub friendly_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub exe: String,
+    pub rect: [i32; 4],
+    pub is_minimized: bool,
+    pub icon_bgra: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Lists active monitors ordered primary-first, matching `list_sources` and `resolve_source`.
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let mut raw: Vec<MonitorInfo> = Vec::new();
+    let edid_names = display_friendly_names();
+    let primary = Monitor::primary().ok().map(|m| m.as_raw_hmonitor() as isize);
+
+    for m in Monitor::enumerate().unwrap_or_default() {
+        let hmon = m.as_raw_hmonitor() as isize;
+        let mut ex = MONITORINFOEXW::default();
+        ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(HMONITOR(hmon as *mut _), (&raw mut ex).cast()) }.as_bool() {
+            continue;
+        }
+        let r = ex.monitorInfo.rcMonitor;
+        let dev_len = ex.szDevice.iter().position(|&c| c == 0).unwrap_or(ex.szDevice.len());
+        let device_name = String::from_utf16_lossy(&ex.szDevice[..dev_len]);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = unsafe { GetDpiForMonitor(HMONITOR(hmon as *mut _), MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let refresh_hz = display_refresh_hz(&ex.szDevice);
+        let friendly_name = edid_names
+            .get(&device_name)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| m.device_string().ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| device_name.clone());
+        let is_primary = Some(hmon) == primary || (ex.monitorInfo.dwFlags & 1 != 0);
+        raw.push(MonitorInfo {
+            index: 0,
+            is_primary,
+            hmonitor: hmon,
+            rect: [r.left, r.top, r.right, r.bottom],
+            dpi: dpi_x.max(96),
+            refresh_hz,
+            friendly_name,
+        });
+    }
+
+    if let Some(i) = raw.iter().position(|m| Some(m.hmonitor) == primary) {
+        raw[..=i].rotate_right(1);
+    }
+    for (i, m) in raw.iter_mut().enumerate() {
+        m.index = i;
+    }
+    raw
+}
+
+fn display_refresh_hz(device: &[u16]) -> u32 {
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(windows::core::PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    }
+}
+
+fn display_friendly_names() -> HashMap<String, String> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+
+    let mut out = HashMap::new();
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.is_err() {
+        return out;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    }
+    .is_err()
+    {
+        return out;
+    }
+    paths.truncate(path_count as usize);
+
+    for path in &paths {
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        src.header.adapterId = path.sourceInfo.adapterId;
+        src.header.id = path.sourceInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+            continue;
+        }
+        let gdi_len = src.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(src.viewGdiDeviceName.len());
+        let gdi_name = String::from_utf16_lossy(&src.viewGdiDeviceName[..gdi_len]);
+
+        let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tgt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        tgt.header.adapterId = path.targetInfo.adapterId;
+        tgt.header.id = path.targetInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt.header) } != 0 {
+            continue;
+        }
+        let name_len = tgt
+            .monitorFriendlyDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(tgt.monitorFriendlyDeviceName.len());
+        let friendly = String::from_utf16_lossy(&tgt.monitorFriendlyDeviceName[..name_len]).trim().to_owned();
+        if !gdi_name.is_empty() && !friendly.is_empty() {
+            out.insert(gdi_name, friendly);
+        }
+    }
+    out
+}
+
+/// Lists capturable top-level windows with bounds and optional 32x32 BGRA app icons.
+pub fn list_windows(include_icons: bool) -> Vec<WindowInfo> {
+    let own_pid = std::process::id();
+    let mut out = Vec::new();
+    for w in Window::enumerate().unwrap_or_default() {
+        let Ok(title) = w.title() else { continue };
+        if title.trim().is_empty() || w.process_id().ok() == Some(own_pid) || cloaked(&w) {
+            continue;
+        }
+        let hwnd_raw = w.as_raw_hwnd() as isize;
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let pid = w.process_id().ok();
+        let exe_path = pid.and_then(process_path);
+        let exe = exe_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let rect = window_bounds(hwnd_raw).unwrap_or([0, 0, 0, 0]);
+        let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let icon_bgra = include_icons
+            .then(|| extract_window_icon(hwnd, exe_path.as_deref()))
+            .flatten();
+        out.push(WindowInfo {
+            hwnd: hwnd_raw,
+            title,
+            exe,
+            rect,
+            is_minimized,
+            icon_bgra,
+        });
+    }
+    out
+}
+
+/// Returns physical visible window bounds matching Windows Graphics Capture.
+pub fn window_bounds(hwnd: isize) -> Option<[i32; 4]> {
+    let hwnd = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok()
+        || unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    ok.then_some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
 /// Whether the window is still open.
 pub fn window_open(hwnd: isize) -> bool {
     unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool()
 }
 
-fn process_exe(pid: u32) -> Option<String> {
+fn process_path(pid: u32) -> Option<std::path::PathBuf> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     let read = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len) };
     let _ = unsafe { CloseHandle(process) };
     read.ok()?;
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
-    Some(path.file_name()?.to_string_lossy().into_owned())
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize])))
+}
+
+fn process_exe(pid: u32) -> Option<String> {
+    Some(process_path(pid)?.file_name()?.to_string_lossy().into_owned())
+}
+
+fn extract_window_icon(hwnd: HWND, exe_path: Option<&std::path::Path>) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
+            let mut result = 0usize;
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                30,
+                Some(&mut result),
+            )
+            .0 != 0
+                && result != 0
+            {
+                if let Some(px) = super::cursor::rasterize_icon(HICON(result as *mut _), Some((32, 32))) {
+                    return Some(px);
+                }
+            }
+        }
+        for idx in [GCLP_HICONSM, GCLP_HICON] {
+            let raw = GetClassLongPtrW(hwnd, idx);
+            if raw != 0 {
+                if let Some(px) = super::cursor::rasterize_icon(HICON(raw as *mut _), Some((32, 32))) {
+                    return Some(px);
+                }
+            }
+        }
+        if let Some(path) = exe_path {
+            let hpath = windows::core::HSTRING::from(path.as_os_str());
+            let mut shfi = SHFILEINFOW::default();
+            let ok = SHGetFileInfoW(
+                &hpath,
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON,
+            );
+            if ok != 0 && !shfi.hIcon.is_invalid() {
+                let px = super::cursor::rasterize_icon(shfi.hIcon, Some((32, 32)));
+                let _ = DestroyIcon(shfi.hIcon);
+                return px;
+            }
+        }
+        None
+    }
 }
 
 fn cloaked(window: &Window) -> bool {

@@ -9,6 +9,48 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::audio::{CHANNELS, InputKind, InputShared, SAMPLE_RATE};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Lists active audio endpoints for `kind`, with the Windows default device placed first.
+pub fn list_devices(kind: InputKind) -> Vec<AudioDeviceInfo> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+
+    let Ok(enumerator) = DeviceEnumerator::new() else {
+        return Vec::new();
+    };
+    let dir = direction(kind);
+    let default_id = enumerator.get_default_device(dir).and_then(|d| d.get_id()).ok();
+    let Ok(collection) = enumerator.get_device_collection(dir) else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for item in &collection {
+        let Ok(dev) = item else { continue };
+        let Ok(id) = dev.get_id() else { continue };
+        let name = dev.get_friendlyname().unwrap_or_else(|_| "Audio Device".to_owned());
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        devices.push(AudioDeviceInfo { id, name, is_default });
+    }
+    devices.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
+    devices
+}
+
 fn direction(kind: InputKind) -> Direction {
     match kind {
         InputKind::System => Direction::Render,

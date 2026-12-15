@@ -591,6 +591,7 @@ dependencies = [
  "windows",
  "windows-capture",
  "windows-future",
+ "windows-numerics",
  "winresource",
 ]
 

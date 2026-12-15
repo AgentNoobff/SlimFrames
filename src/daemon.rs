@@ -25,6 +25,7 @@ use crate::hotkeys::{Binding, GlobalHotkeys};
 use crate::platform::encoder::{Encoder, PendingFile};
 use crate::platform::sys;
 use crate::tray::{Tray, TrayCommand, TrayState};
+use crate::ui::{SettingsSnapshot, UiEvent, UiHandle};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const TIMER_ACTIVE_ID: usize = 1;
@@ -45,6 +46,7 @@ enum JobOutcome {
 enum DaemonEvent {
     Hotkey(Action),
     Tray(TrayCommand),
+    Ui(UiEvent),
     JobDone(JobOutcome),
     SessionWake,
     SecondInstance,
@@ -101,11 +103,15 @@ struct Daemon {
     bound_actions: Arc<Mutex<Vec<Action>>>,
     jobs: Vec<JobHandle>,
     named: HashSet<PathBuf>,
+    ui: Option<UiHandle>,
+    last_ui_snapshot: Option<SettingsSnapshot>,
+    hotkey_capture_active: bool,
     timer_running: bool,
     should_exit: bool,
 }
 
 pub fn run() -> Result<(), String> {
+    sys::ensure_per_monitor_dpi();
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let res = run_inner();
     unsafe { CoUninitialize() };
@@ -186,6 +192,9 @@ fn run_inner() -> Result<(), String> {
         bound_actions,
         jobs: Vec::new(),
         named: HashSet::new(),
+        ui: None,
+        last_ui_snapshot: None,
+        hotkey_capture_active: false,
         timer_running: false,
         should_exit: false,
     };
@@ -279,21 +288,16 @@ impl Daemon {
         let pending: Vec<DaemonEvent> = self.events.lock().unwrap().drain(..).collect();
         for ev in pending {
             match ev {
-                DaemonEvent::Hotkey(action) => self.handle_action(action, true),
+                DaemonEvent::Hotkey(action) => {
+                    if !self.hotkey_capture_active {
+                        self.handle_action(action, true);
+                    }
+                }
                 DaemonEvent::Tray(cmd) => self.handle_tray(cmd),
+                DaemonEvent::Ui(ev) => self.handle_ui(ev),
                 DaemonEvent::JobDone(outcome) => self.handle_job_done(outcome),
                 DaemonEvent::SessionWake => self.check_active_session(),
-                DaemonEvent::SecondInstance => {
-                    let msg = if self.is_replaying() {
-                        format!(
-                            "SlimFrames is running in tray ({} to save replay)",
-                            self.config.hotkeys.save_replay.as_deref().unwrap_or("tray")
-                        )
-                    } else {
-                        "SlimFrames is running in tray".into()
-                    };
-                    self.flash(&msg, self.is_recording() || self.is_replaying());
-                }
+                DaemonEvent::SecondInstance => self.open_or_focus_settings(),
             }
         }
 
@@ -355,19 +359,158 @@ impl Daemon {
                 self.apply_tray_setting(|c| c.game_capture_small_windows = next, msg);
             }
             TrayCommand::OpenFolder => sys::open_folder(&self.config.output_dir),
-            TrayCommand::OpenConfig => {
-                self.config.ensure_exists();
-                if let Some(path) = config::path() {
-                    sys::open_file(path);
-                }
-            }
-            TrayCommand::OpenGuide => {
-                if let Ok(path) = Config::write_guide() {
-                    sys::open_file(&path);
-                }
-            }
+            TrayCommand::OpenSettings => self.open_or_focus_settings(),
             TrayCommand::ReloadConfig => self.reload_config(),
             TrayCommand::Exit => self.should_exit = true,
+        }
+    }
+
+    fn open_or_focus_settings(&mut self) {
+        if let Some(ui) = &self.ui {
+            ui.focus();
+            return;
+        }
+        let snap = self.settings_snapshot(None);
+        let events = self.events.clone();
+        let wake = self.wake.clone();
+        let wake_ev = wake.clone();
+        match UiHandle::open(
+            snap.clone(),
+            move |ev| {
+                events.lock().unwrap().push(DaemonEvent::Ui(ev));
+            },
+            move || wake_ev.wake(),
+        ) {
+            Ok(handle) => {
+                self.last_ui_snapshot = Some(snap);
+                self.ui = Some(handle);
+            }
+            Err(e) => {
+                self.flash(&format!("Could not open Settings: {e}"), false);
+            }
+        }
+    }
+
+    fn handle_ui(&mut self, ev: UiEvent) {
+        match ev {
+            UiEvent::Closed => {
+                if self.hotkey_capture_active {
+                    self.hotkey_capture_active = false;
+                    let _ = self.bind_hotkeys();
+                }
+                if let Some(ui) = self.ui.take() {
+                    ui.join();
+                }
+                self.last_ui_snapshot = None;
+            }
+            UiEvent::OpenOutputFolder => sys::open_folder(&self.config.output_dir),
+            UiEvent::SetHotkeyCapture(active) => {
+                if self.hotkey_capture_active == active {
+                    return;
+                }
+                self.hotkey_capture_active = active;
+                if active {
+                    if let Some(hk) = &mut self.hotkeys {
+                        hk.unbind();
+                    }
+                    self.bound_actions.lock().unwrap().clear();
+                } else {
+                    let failed = self.bind_hotkeys();
+                    let hotkey_err = if !failed.is_empty() {
+                        let msg = format!("Hotkey conflict: {}", failed.join(", "));
+                        self.flash(&msg, false);
+                        Some(msg)
+                    } else {
+                        None
+                    };
+                    let snap = self.settings_snapshot(hotkey_err);
+                    if let Some(ui) = &self.ui {
+                        ui.sync(snap.clone());
+                    }
+                    self.last_ui_snapshot = Some(snap);
+                }
+            }
+            UiEvent::ApplyConfig(mut next) => {
+                next.last_recording = self.config.last_recording.clone();
+                let session_changed = next.session_changed(&self.config);
+                if session_changed && self.is_recording() {
+                    self.flash("Stop recording before changing video, audio, or source settings", false);
+                    let snap = self.settings_snapshot(None);
+                    if let Some(ui) = &self.ui {
+                        ui.sync(snap.clone());
+                    }
+                    self.last_ui_snapshot = Some(snap);
+                    return;
+                }
+                let prev = std::mem::replace(&mut self.config, next);
+                if self.config == prev {
+                    return;
+                }
+                let _ = self.config.save();
+                self.config_mtime = config_mtime();
+
+                let mut hotkey_err = None;
+                if !self.hotkey_capture_active && self.config.hotkeys != prev.hotkeys {
+                    let failed = self.bind_hotkeys();
+                    if !failed.is_empty() {
+                        let msg = format!("Hotkey conflict: {}", failed.join(", "));
+                        self.flash(&msg, false);
+                        hotkey_err = Some(msg);
+                    }
+                }
+
+                if self.is_replaying() && session_changed {
+                    self.stop_idle_session();
+                    self.start_replay(false);
+                } else if let RecState::Active { session, replay: true, .. } = &self.rec
+                    && self.config.replay_seconds != prev.replay_seconds
+                {
+                    session.shared.outputs.lock().unwrap().set_replay(Some(self.config.replay_seconds));
+                }
+
+                let snap = self.settings_snapshot(hotkey_err);
+                if let Some(ui) = &self.ui {
+                    ui.sync(snap.clone());
+                }
+                self.last_ui_snapshot = Some(snap);
+            }
+        }
+    }
+
+    fn current_status_text(&self) -> String {
+        let recording = self.is_recording();
+        let replay = self.is_replaying();
+        let paused = self.is_paused();
+        let active_codec = match &self.rec {
+            RecState::Active { session, .. } => session.shared.active_codec.lock().unwrap().unwrap_or(self.config.codec),
+            _ => self.config.codec,
+        };
+        if let RecState::Active { session, .. } = &self.rec {
+            let outputs = session.shared.outputs.lock().unwrap();
+            let rec_secs = outputs.recorded().as_secs();
+            drop(outputs);
+            let res = self.config.resolution.label();
+            let fps = self.config.fps;
+            let codec = active_codec.label();
+            match (recording, paused, replay) {
+                (true, true, _) => format!("Paused · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
+                (true, false, _) => format!("Recording · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
+                (false, _, true) => format!("Replay Buffer · {}s ({res}{fps} {codec})", self.config.replay_seconds),
+                _ => "Starting...".into(),
+            }
+        } else if matches!(self.rec, RecState::Saving(_)) {
+            "Saving recording...".into()
+        } else {
+            "Idle".into()
+        }
+    }
+
+    fn settings_snapshot(&self, hotkey_error: Option<String>) -> SettingsSnapshot {
+        SettingsSnapshot {
+            config: self.config.clone(),
+            codec_support: crate::platform::encoder::codec_support(),
+            recording_locked: self.is_recording(),
+            hotkey_error,
         }
     }
 
@@ -776,30 +919,7 @@ impl Daemon {
         let recording = self.is_recording();
         let replay = self.is_replaying();
         let paused = self.is_paused();
-
-        let active_codec = match &self.rec {
-            RecState::Active { session, .. } => session.shared.active_codec.lock().unwrap().unwrap_or(self.config.codec),
-            _ => self.config.codec,
-        };
-
-        let status_text = if let RecState::Active { session, .. } = &self.rec {
-            let outputs = session.shared.outputs.lock().unwrap();
-            let rec_secs = outputs.recorded().as_secs();
-            drop(outputs);
-            let res = self.config.resolution.label();
-            let fps = self.config.fps;
-            let codec = active_codec.label();
-            match (recording, paused, replay) {
-                (true, true, _) => format!("Paused · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
-                (true, false, _) => format!("Recording · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
-                (false, _, true) => format!("Replay Buffer · {}s ({res}{fps} {codec})", self.config.replay_seconds),
-                _ => "Starting...".into(),
-            }
-        } else if matches!(self.rec, RecState::Saving(_)) {
-            "Saving recording...".into()
-        } else {
-            "Idle".into()
-        };
+        let status_text = self.current_status_text();
 
         self.tray.update(TrayState {
             recording,
@@ -818,9 +938,20 @@ impl Daemon {
             game_capture: self.config.game_capture,
             game_capture_small_windows: self.config.game_capture_small_windows,
         });
+
+        if let Some(ui) = &self.ui {
+            let snap = self.settings_snapshot(None);
+            if self.last_ui_snapshot.as_ref() != Some(&snap) {
+                ui.sync(snap.clone());
+                self.last_ui_snapshot = Some(snap);
+            }
+        }
     }
 
     fn shutdown(&mut self) {
+        if let Some(ui) = self.ui.take() {
+            ui.close();
+        }
         sys::stop_show_requests();
         if let Some(mut hk) = self.hotkeys.take() {
             hk.unbind();

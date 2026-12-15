@@ -413,17 +413,6 @@ impl Config {
         }
     }
 
-    pub fn guide_path() -> Option<PathBuf> {
-        Some(path()?.with_file_name("settings-guide.txt"))
-    }
-
-    /// Writes a plain-language settings guide alongside `settings.json` and returns its path.
-    pub fn write_guide() -> std::io::Result<PathBuf> {
-        let guide = Self::guide_path().ok_or_else(|| std::io::Error::other("settings path unavailable"))?;
-        Self::write_guide_to(&guide)?;
-        Ok(guide)
-    }
-
     pub fn write_guide_to(path: &Path) -> std::io::Result<()> {
         write_replacing(path, SETTINGS_GUIDE.as_bytes())
     }
@@ -519,6 +508,49 @@ impl Config {
             || self.source != other.source
             || self.region != other.region
     }
+
+    /// Returns a concise human summary of the active quality/bitrate behavior.
+    pub fn effective_bitrate_hint(&self) -> String {
+        let (w, h) = match self.resolution {
+            Resolution::Native => (1920, 1080),
+            Resolution::P1440 => (2560, 1440),
+            Resolution::P1080 => (1920, 1080),
+            Resolution::P720 => (1280, 720),
+        };
+        let fps = self.fps.max(1);
+        match self.quality {
+            Quality::Cqp(qp) => format!("Constant quality CQP {qp} (lower is sharper)"),
+            Quality::BitrateKbps(kbps) => {
+                let kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                format!("{:.1} Mbps target bitrate ({kbps} kbps)", kbps as f64 / 1000.0)
+            }
+            Quality::Low | Quality::Medium | Quality::High => {
+                let bps = self.quality.bitrate(self.codec, w, h, fps);
+                let res_label = match self.resolution {
+                    Resolution::Native => "1080p ref",
+                    _ => self.resolution.label(),
+                };
+                format!("~{:.1} Mbps at {res_label} {fps} fps", bps as f64 / 1_000_000.0)
+            }
+        }
+    }
+}
+
+/// Normalizes a user-entered process name for `game_capture_apps`.
+pub fn normalize_exe_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = Path::new(trimmed).file_name()?.to_string_lossy().trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    if Path::new(&name).extension().is_none() {
+        Some(format!("{name}.exe"))
+    } else {
+        Some(name)
+    }
 }
 
 fn strip_line_comments(input: &str) -> String {
@@ -568,9 +600,9 @@ SLIMFRAMES SETTINGS GUIDE
 
 HOW TO EDIT SETTINGS
 --------------------
-1. Right-click the SlimFrames tray icon and choose Open Settings (settings.json).
-2. Edit the values you want and save the file.
-3. Click Reload Settings in the tray menu so your changes take effect right away.
+1. Right-click the SlimFrames tray icon and choose Settings... to adjust options visually.
+2. Or edit settings.json directly in your SlimFrames config folder alongside this guide.
+3. Click Reload Settings in the tray menu after editing settings.json manually.
 
 Notes
 - You can write // notes in settings.json on their own line or after a value.
@@ -770,7 +802,7 @@ Example C - Smaller replay and recording files
   What it does       Chooses which screen or application window SlimFrames captures.
   Options
     {"type": "primary_monitor"}                     Your main display.
-    {"type": "monitor", "index": 1}                 A specific display (1 = first, 2 = second, etc.).
+    {"type": "monitor", "index": 0}                 A specific display (0 = primary, 1 = second, etc.).
     {"type": "window", "title_contains": "Text"}    One specific window matching part of its title (keeps other apps hidden on Alt+Tab).
   Default            {"type": "primary_monitor"}
 
@@ -1042,5 +1074,14 @@ mod tests {
         assert!(!text.contains('—'));
         assert!(!text.contains('–'));
         assert!(!text.contains(';'));
+    }
+
+    #[test]
+    fn exe_entry_normalization_and_bitrate_hints_work() {
+        assert_eq!(normalize_exe_entry("  javaw  ").as_deref(), Some("javaw.exe"));
+        assert_eq!(normalize_exe_entry(r#""C:\Games\game.exe""#).as_deref(), Some("game.exe"));
+        assert_eq!(normalize_exe_entry("   "), None);
+        let cfg = Config::default();
+        assert!(cfg.effective_bitrate_hint().contains("12.0 Mbps"));
     }
 }

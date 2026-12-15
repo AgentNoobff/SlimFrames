@@ -6,7 +6,7 @@ pub mod capture;
 mod cursor;
 mod duplication;
 pub mod encoder;
-mod hook;
+pub mod hook;
 pub mod hotkeys;
 mod mf;
 mod qsv;

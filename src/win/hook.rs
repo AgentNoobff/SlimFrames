@@ -1,9 +1,10 @@
 //! Host-side in-process game capture controller, safe injector, and async D3D11_QUERY_EVENT ring sync.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,8 +23,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
-    TH32CS_SNAPMODULE32,
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
+    Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
@@ -234,6 +238,643 @@ fn anti_cheat_service_active() -> bool {
     }
     let _ = unsafe { CloseServiceHandle(scm) };
     running
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetectedGameEntry {
+    pub name: String,
+    pub exe: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetectedGamesReport {
+    pub safe: Vec<DetectedGameEntry>,
+    pub unsafe_games: Vec<DetectedGameEntry>,
+}
+
+const EXTRA_SCAN_AC_MODULES: &[(&str, &str)] = &[
+    ("eaanticheat", "EA AntiCheat"),
+    ("easyanticheat", "EasyAntiCheat"),
+    ("beclient", "BattlEye"),
+    ("beservice", "BattlEye"),
+    ("battleye", "BattlEye"),
+    ("vgk", "Riot Vanguard"),
+    ("vgc", "Riot Vanguard"),
+    ("vanguard", "Riot Vanguard"),
+    ("ricochet", "RICOCHET"),
+    ("randgrid", "RICOCHET"),
+    ("hoyokprotect", "HoYoKProtect"),
+    ("mhyprot", "HoYoKProtect"),
+    ("neacsafe", "NeacSafe"),
+    ("tenprotect", "ACE / TenProtect"),
+    ("ace-base", "Anti-Cheat Expert"),
+    ("ace-game", "Anti-Cheat Expert"),
+    ("gameguard", "nProtect GameGuard"),
+    ("npgg", "nProtect GameGuard"),
+    ("nprotect", "nProtect GameGuard"),
+    ("xigncode", "XIGNCODE3"),
+    ("xhunter", "XIGNCODE3"),
+    ("fairfight", "FairFight"),
+    ("punkbuster", "PunkBuster"),
+    ("pbcl", "PunkBuster"),
+    ("wellbia", "XIGNCODE3 / Wellbia"),
+    ("hackshield", "HackShield"),
+    ("hyperion", "Hyperion anti-tamper"),
+    ("byfron", "Hyperion anti-tamper"),
+    ("bedrock_anticheat", "Anti-cheat"),
+];
+
+const LAUNCHER_OR_UTILITY_EXES: &[&str] = &[
+    "steam.exe",
+    "steamservice.exe",
+    "steamerrorreporter.exe",
+    "gameoverlayui.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "battle.net.exe",
+    "eadesktop.exe",
+    "eabackgroundservice.exe",
+    "upc.exe",
+    "ubisoftconnect.exe",
+    "gog galaxy.exe",
+    "galaxyclient.exe",
+    "playnite.desktopapp.exe",
+    "nvidia app.exe",
+    "nvcontainer.exe",
+    "nvidia overlay.exe",
+    "geforce experience.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "rtss.exe",
+    "msiafterburner.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "lively.exe",
+    "losslessscaling.exe",
+    "webview2.exe",
+    "msedgewebview2.exe",
+    "crashpad_handler.exe",
+    "unitycrashhandler64.exe",
+    "unitycrashhandler32.exe",
+    "unins000.exe",
+    "setup.exe",
+    "vc_redist.x64.exe",
+    "vc_redist.x86.exe",
+    "dxsetup.exe",
+    "ue4prereqsetup_x64.exe",
+    "ueprereqsetup_x64.exe",
+];
+
+const KNOWN_UNSAFE_GAME_TITLES: &[(&str, &str)] = &[
+    ("valorant", "Riot Vanguard"),
+    ("league of legends", "Riot Vanguard"),
+    ("teamfight tactics", "Riot Vanguard"),
+    ("counter-strike 2", "VAC Trusted Mode blocks hooks"),
+    ("fortnite", "EasyAntiCheat / BattlEye"),
+    ("apex legends", "EasyAntiCheat"),
+    ("pubg", "BattlEye / Wellbia"),
+    ("call of duty", "RICOCHET"),
+    ("rainbow six siege", "BattlEye / QB"),
+    ("destiny 2", "BattlEye"),
+    ("genshin impact", "HoYoKProtect"),
+    ("honkai: star rail", "HoYoKProtect"),
+    ("honkai star rail", "HoYoKProtect"),
+    ("zenless zone zero", "HoYoKProtect"),
+    ("wuthering waves", "Anti-Cheat Expert"),
+    ("rust", "EasyAntiCheat"),
+    ("dead by daylight", "EasyAntiCheat"),
+    ("escape from tarkov", "BattlEye"),
+    ("lost ark", "EasyAntiCheat"),
+    ("halo infinite", "Arbiter / EasyAntiCheat"),
+    ("naraka: bladepoint", "NeacSafe"),
+    ("throne and liberty", "EasyAntiCheat"),
+    ("helldivers 2", "nProtect GameGuard"),
+    ("elden ring", "EasyAntiCheat"),
+    ("armored core vi", "EasyAntiCheat"),
+    ("vrchat", "EasyAntiCheat"),
+    ("for honor", "EasyAntiCheat"),
+    ("the finals", "EasyAntiCheat"),
+    ("arc raiders", "EasyAntiCheat"),
+    ("delta force", "Anti-Cheat Expert"),
+    ("roblox", "Hyperion anti-tamper"),
+    ("ea sports fc", "EA AntiCheat"),
+    ("battlefield", "EA AntiCheat"),
+    ("rocket league", "EOS / Protected"),
+    ("fall guys", "EasyAntiCheat"),
+    ("paladins", "EasyAntiCheat"),
+    ("smite", "EasyAntiCheat"),
+    ("black desert", "EasyAntiCheat"),
+    ("new world", "EasyAntiCheat"),
+    ("albion online", "BattlEye"),
+    ("dayz", "BattlEye"),
+    ("arma 3", "BattlEye"),
+    ("hunt: showdown", "EasyAntiCheat"),
+    ("chivalry 2", "EasyAntiCheat"),
+    ("insurgency: sandstorm", "EasyAntiCheat"),
+    ("squad", "EasyAntiCheat"),
+    ("marauders", "EasyAntiCheat"),
+    ("dark and darker", "Ironshield"),
+];
+
+pub fn detect_games() -> DetectedGamesReport {
+    let mut safe_map: HashMap<String, DetectedGameEntry> = HashMap::new();
+    let mut unsafe_map: HashMap<String, DetectedGameEntry> = HashMap::new();
+
+    detect_running_games(&mut safe_map, &mut unsafe_map);
+    detect_steam_games(&mut safe_map, &mut unsafe_map);
+    detect_epic_games(&mut safe_map, &mut unsafe_map);
+    detect_minecraft_games(&mut safe_map);
+    detect_standalone_unsafe_games(&mut unsafe_map);
+
+    for key in unsafe_map.keys() {
+        safe_map.remove(key);
+    }
+
+    let mut safe: Vec<DetectedGameEntry> = safe_map.into_values().collect();
+    let mut unsafe_games: Vec<DetectedGameEntry> = unsafe_map.into_values().collect();
+    safe.sort_by_key(|g| g.name.to_ascii_lowercase());
+    unsafe_games.sort_by_key(|g| g.name.to_ascii_lowercase());
+    DetectedGamesReport { safe, unsafe_games }
+}
+
+fn push_safe(map: &mut HashMap<String, DetectedGameEntry>, name: impl Into<String>, exe: impl Into<String>) {
+    let exe = exe.into();
+    let key = exe.to_ascii_lowercase();
+    if key.is_empty() || is_non_game_or_utility(&key) {
+        return;
+    }
+    map.entry(key).or_insert_with(|| DetectedGameEntry {
+        name: name.into(),
+        exe,
+        reason: None,
+    });
+}
+
+fn push_unsafe(
+    map: &mut HashMap<String, DetectedGameEntry>,
+    name: impl Into<String>,
+    exe: impl Into<String>,
+    reason: impl Into<String>,
+) {
+    let name = name.into();
+    let exe = exe.into();
+    let key = if exe.is_empty() {
+        format!("name:{}", name.to_ascii_lowercase())
+    } else {
+        exe.to_ascii_lowercase()
+    };
+    map.entry(key).or_insert_with(|| DetectedGameEntry {
+        name,
+        exe,
+        reason: Some(reason.into()),
+    });
+}
+
+fn is_non_game_or_utility(lower_exe: &str) -> bool {
+    NON_GAME_EXES.iter().any(|b| *b == lower_exe)
+        || LAUNCHER_OR_UTILITY_EXES.iter().any(|b| *b == lower_exe)
+        || lower_exe.contains("unins")
+        || lower_exe.contains("crashhandler")
+        || lower_exe.contains("prereq")
+        || lower_exe.contains("redist")
+        || lower_exe.contains("setup")
+}
+
+fn match_known_unsafe_title(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    KNOWN_UNSAFE_GAME_TITLES
+        .iter()
+        .find(|(pat, _)| lower.contains(*pat))
+        .map(|(_, reason)| *reason)
+}
+
+fn match_anti_cheat_module(module_or_name: &str) -> Option<&'static str> {
+    let lower = module_or_name.to_ascii_lowercase();
+    EXTRA_SCAN_AC_MODULES
+        .iter()
+        .find(|(pat, _)| lower.contains(*pat))
+        .map(|(_, reason)| *reason)
+}
+
+fn detect_running_games(
+    safe: &mut HashMap<String, DetectedGameEntry>,
+    unsafe_games: &mut HashMap<String, DetectedGameEntry>,
+) {
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    let mut pe = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut has = unsafe { Process32FirstW(snap, &mut pe) }.is_ok();
+    let self_pid = std::process::id();
+    while has {
+        let pid = pe.th32ProcessID;
+        if pid != 0 && pid != self_pid
+            && let Some(path) = inspect_64bit_exe_path(pid)
+            && let Some(exe) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+        {
+            let lower_exe = exe.to_ascii_lowercase();
+            let path_lower = path.to_string_lossy().to_ascii_lowercase();
+            let system_path = path_lower.contains("\\windows\\") || path_lower.contains("\\system32\\");
+            if !system_path && !is_non_game_or_utility(&lower_exe)
+                && let Some(mods) = list_process_modules(pid)
+            {
+                let mut ac_reason = mods.iter().find_map(|m| match_anti_cheat_module(m));
+                if ac_reason.is_none() {
+                    ac_reason = match_known_unsafe_title(&lower_exe);
+                }
+                if let Some(reason) = ac_reason {
+                    let display = exe.trim_end_matches(".exe").to_owned();
+                    push_unsafe(unsafe_games, display, exe, reason);
+                } else if running_modules_look_like_game(&lower_exe, &path_lower, &mods) {
+                    let display = if lower_exe == "javaw.exe" {
+                        "Java / Minecraft".to_owned()
+                    } else {
+                        exe.trim_end_matches(".exe").to_owned()
+                    };
+                    push_safe(safe, display, exe);
+                }
+            }
+        }
+        has = unsafe { Process32NextW(snap, &mut pe) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snap) };
+}
+
+fn running_modules_look_like_game(lower_exe: &str, path_lower: &str, mods: &[String]) -> bool {
+    let mut has_gfx = false;
+    let mut has_engine = false;
+    for m in mods {
+        let lm = m.to_ascii_lowercase();
+        if matches!(
+            lm.as_str(),
+            "libcef.dll"
+                | "chrome_elf.dll"
+                | "wpfgfx_cor3.dll"
+                | "wpfgfx_v0400.dll"
+                | "presentationcore.ni.dll"
+                | "microsoft.web.webview2.core.dll"
+                | "qt5gui.dll"
+                | "qt6gui.dll"
+                | "node.dll"
+        ) {
+            return false;
+        }
+        if GRAPHICS_MODULES.iter().any(|g| lm == *g) || lm == "vulkan-1.dll" {
+            has_gfx = true;
+        }
+        if lm.contains("unityplayer")
+            || lm.contains("lwjgl")
+            || lm.contains("steam_api")
+            || lm.contains("eossdk")
+            || lm.contains("bink2w64")
+            || lm.contains("fmod")
+            || lm.contains("wwise")
+        {
+            has_engine = true;
+        }
+    }
+    if !has_gfx {
+        return false;
+    }
+    let game_path = path_lower.contains("\\steamapps\\common\\")
+        || path_lower.contains("\\epic games\\")
+        || path_lower.contains("\\xboxgames\\")
+        || path_lower.contains("\\gog galaxy\\games\\")
+        || path_lower.contains("\\.minecraft\\")
+        || path_lower.contains("\\prismlauncher\\")
+        || path_lower.contains("\\modrinthapp\\");
+    if lower_exe == "javaw.exe" {
+        return mods.iter().any(|m| {
+            let lm = m.to_ascii_lowercase();
+            lm == "opengl32.dll" || lm.contains("lwjgl")
+        });
+    }
+    game_path || has_engine
+}
+
+fn inspect_64bit_exe_path(pid: u32) -> Option<PathBuf> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut wow64 = windows::Win32::Foundation::FALSE;
+    let wow_ok = unsafe { IsWow64Process(process, &mut wow64) }.is_ok();
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let name_ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+    let _ = unsafe { CloseHandle(process) };
+    if !wow_ok || wow64.as_bool() || !name_ok {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+fn reg_read_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value: &str) -> Option<String> {
+    let sub_w = to_wide_null(subkey);
+    let val_w = to_wide_null(value);
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() || bytes < 2 {
+        return None;
+    }
+    let chars = (bytes as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..chars]))
+}
+
+fn detect_steam_games(
+    safe: &mut HashMap<String, DetectedGameEntry>,
+    unsafe_games: &mut HashMap<String, DetectedGameEntry>,
+) {
+    let mut steam_roots = Vec::new();
+    if let Some(p) = reg_read_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") {
+        steam_roots.push(PathBuf::from(p));
+    }
+    if let Some(p) = reg_read_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath") {
+        steam_roots.push(PathBuf::from(p));
+    }
+    steam_roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+
+    let mut libraries = HashSet::new();
+    for root in steam_roots {
+        if !root.exists() {
+            continue;
+        }
+        libraries.insert(root.clone());
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = fs::read_to_string(&vdf) {
+            for lib in parse_steam_library_paths(&text) {
+                libraries.insert(lib);
+            }
+        }
+    }
+
+    for lib in libraries {
+        let steamapps = lib.join("steamapps");
+        let Ok(entries) = fs::read_dir(&steamapps) else { continue };
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+            let Some((appid, name, installdir)) = parse_steam_manifest(&text) else { continue };
+            if appid == "228980" || name.to_ascii_lowercase().contains("redistributable") || name.to_ascii_lowercase().contains("proton") {
+                continue;
+            }
+            let game_dir = steamapps.join("common").join(&installdir);
+            if !game_dir.exists() {
+                continue;
+            }
+            classify_game_directory(&name, &game_dir, None, safe, unsafe_games);
+        }
+    }
+}
+
+fn parse_steam_library_paths(vdf: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in vdf.lines() {
+        if let Some((k, v)) = parse_vdf_kv(line)
+            && k.eq_ignore_ascii_case("path")
+        {
+            out.push(PathBuf::from(v.replace("\\\\", "\\")));
+        }
+    }
+    out
+}
+
+fn parse_steam_manifest(acf: &str) -> Option<(String, String, String)> {
+    let mut appid = None;
+    let mut name = None;
+    let mut installdir = None;
+    for line in acf.lines() {
+        if let Some((k, v)) = parse_vdf_kv(line) {
+            match k.to_ascii_lowercase().as_str() {
+                "appid" => appid = Some(v),
+                "name" => name = Some(v),
+                "installdir" => installdir = Some(v),
+                _ => {}
+            }
+        }
+    }
+    Some((appid?, name?, installdir?))
+}
+
+fn parse_vdf_kv(line: &str) -> Option<(String, String)> {
+    let mut parts = Vec::new();
+    let mut in_quote = false;
+    let mut cur = String::new();
+    for ch in line.chars() {
+        if ch == '"' {
+            if in_quote {
+                parts.push(std::mem::take(&mut cur));
+                in_quote = false;
+            } else {
+                in_quote = true;
+            }
+        } else if in_quote {
+            cur.push(ch);
+        }
+    }
+    if parts.len() >= 2 {
+        Some((parts[0].clone(), parts[1].clone()))
+    } else {
+        None
+    }
+}
+
+fn detect_epic_games(
+    safe: &mut HashMap<String, DetectedGameEntry>,
+    unsafe_games: &mut HashMap<String, DetectedGameEntry>,
+) {
+    let Ok(prog_data) = std::env::var("ProgramData") else { return };
+    let manifests = Path::new(&prog_data).join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
+    let Ok(entries) = fs::read_dir(&manifests) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("item")) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&p) else { continue };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if let Some(cats) = val.get("AppCategories").and_then(|v| v.as_array())
+            && !cats.is_empty()
+            && !cats.iter().any(|c| c.as_str().is_some_and(|s| s.eq_ignore_ascii_case("games")))
+        {
+            continue;
+        }
+        let Some(name) = val.get("DisplayName").and_then(|v| v.as_str()) else { continue };
+        let Some(loc) = val.get("InstallLocation").and_then(|v| v.as_str()) else { continue };
+        let launch = val.get("LaunchExecutable").and_then(|v| v.as_str());
+        let dir = Path::new(loc);
+        if !dir.exists() {
+            continue;
+        }
+        let preferred_exe = launch.and_then(|l| Path::new(l).file_name()).map(|f| f.to_string_lossy().into_owned());
+        classify_game_directory(name, dir, preferred_exe, safe, unsafe_games);
+    }
+}
+
+fn detect_minecraft_games(safe: &mut HashMap<String, DetectedGameEntry>) {
+    let has_java = std::env::var_os("APPDATA").is_some_and(|ad| {
+        let p = PathBuf::from(ad);
+        p.join(".minecraft").exists()
+            || p.join("ModrinthApp").exists()
+            || p.join("PrismLauncher").exists()
+            || p.join(".tlauncher").exists()
+    }) || std::env::var_os("USERPROFILE").is_some_and(|home| {
+        let p = PathBuf::from(home);
+        p.join(".lunarclient").exists() || p.join(".feather").exists()
+    });
+    if has_java {
+        push_safe(safe, "Minecraft: Java Edition", "javaw.exe");
+    }
+
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let bedrock = PathBuf::from(la).join("Packages").join("Microsoft.MinecraftUWP_8wekyb3d8bbwe");
+        if bedrock.exists() {
+            push_safe(safe, "Minecraft for Windows", "Minecraft.Windows.exe");
+        }
+    }
+}
+
+fn detect_standalone_unsafe_games(unsafe_games: &mut HashMap<String, DetectedGameEntry>) {
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let riot_meta = PathBuf::from(pd).join("Riot Games").join("Metadata");
+        if riot_meta.join("valorant.live").exists() {
+            push_unsafe(unsafe_games, "VALORANT", "VALORANT-Win64-Shipping.exe", "Riot Vanguard");
+        }
+        if riot_meta.join("league_of_legends.live").exists() {
+            push_unsafe(unsafe_games, "League of Legends", "League of Legends.exe", "Riot Vanguard");
+        }
+    }
+    if Path::new(r"C:\Riot Games\VALORANT").exists() {
+        push_unsafe(unsafe_games, "VALORANT", "VALORANT-Win64-Shipping.exe", "Riot Vanguard");
+    }
+    if Path::new(r"C:\Riot Games\League of Legends").exists() {
+        push_unsafe(unsafe_games, "League of Legends", "League of Legends.exe", "Riot Vanguard");
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let roblox = PathBuf::from(la).join("Roblox").join("Versions");
+        if roblox.exists() {
+            push_unsafe(unsafe_games, "Roblox", "RobloxPlayerBeta.exe", "Hyperion anti-tamper");
+        }
+    }
+}
+
+fn classify_game_directory(
+    name: &str,
+    dir: &Path,
+    preferred_exe: Option<String>,
+    safe: &mut HashMap<String, DetectedGameEntry>,
+    unsafe_games: &mut HashMap<String, DetectedGameEntry>,
+) {
+    let mut ac_reason = match_known_unsafe_title(name);
+    let mut candidate_exes: Vec<PathBuf> = Vec::new();
+    scan_dir_shallow(dir, 0, &mut ac_reason, &mut candidate_exes);
+
+    let chosen_exe = preferred_exe
+        .filter(|e| !is_non_game_or_utility(&e.to_ascii_lowercase()))
+        .or_else(|| pick_best_64bit_game_exe(dir, &candidate_exes));
+
+    if let Some(reason) = ac_reason {
+        push_unsafe(unsafe_games, name.to_owned(), chosen_exe.unwrap_or_default(), reason);
+    } else if let Some(exe) = chosen_exe {
+        push_safe(safe, name.to_owned(), exe);
+    }
+}
+
+fn scan_dir_shallow(dir: &Path, depth: usize, ac_reason: &mut Option<&'static str>, exes: &mut Vec<PathBuf>) {
+    if depth > 2 || exes.len() > 64 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if ac_reason.is_none() {
+            *ac_reason = match_anti_cheat_module(&fname);
+        }
+        if path.is_dir() {
+            let lower = fname.to_ascii_lowercase();
+            if lower == "easyanticheat" {
+                *ac_reason = Some("EasyAntiCheat");
+            } else if lower == "battleye" {
+                *ac_reason = Some("BattlEye");
+            } else if lower == "__anticheat" || lower == "eaanticheat" {
+                *ac_reason = Some("EA AntiCheat");
+            }
+            if depth < 2 && !matches!(lower.as_str(), "_commonredist" | "directx" | "redist" | "content" | "assets" | "data" | "movies" | "videos" | "logs" | "saves") {
+                scan_dir_shallow(&path, depth + 1, ac_reason, exes);
+            }
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            let lower = fname.to_ascii_lowercase();
+            if !is_non_game_or_utility(&lower) {
+                exes.push(path);
+            }
+        }
+    }
+}
+
+fn pick_best_64bit_game_exe(root: &Path, exes: &[PathBuf]) -> Option<String> {
+    let mut best: Option<(i32, u64, String)> = None;
+    let folder_hint = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    for p in exes {
+        if !is_pe_64bit(p) {
+            continue;
+        }
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        let size = fs::metadata(p).map_or(0, |m| m.len());
+        let mut score = 0i32;
+        if p.parent() == Some(root) {
+            score += 4;
+        }
+        if lower.contains("-win64-shipping") {
+            score += 6;
+        }
+        if !folder_hint.is_empty() && lower.contains(&folder_hint.replace(' ', "")) {
+            score += 5;
+        }
+        if lower.contains("launcher") {
+            score -= 4;
+        }
+        let better = best
+            .as_ref()
+            .is_none_or(|(bs, bsz, _)| score > *bs || (score == *bs && size > *bsz));
+        if better {
+            best = Some((score, size, name));
+        }
+    }
+    best.map(|(_, _, n)| n)
+}
+
+fn is_pe_64bit(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut hdr = [0u8; 4096];
+    let Ok(n) = f.read(&mut hdr) else { return false };
+    if n < 0x40 || &hdr[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([hdr[0x3c], hdr[0x3d], hdr[0x3e], hdr[0x3f]]) as usize;
+    if pe_off + 6 > n || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([hdr[pe_off + 4], hdr[pe_off + 5]]);
+    machine == 0x8664
 }
 
 fn ensure_hook_dll_path() -> Result<PathBuf, String> {
@@ -783,5 +1424,43 @@ mod tests {
             }
             assert!(ready, "D3D11_QUERY_EVENT never reached S_OK after VideoProcessorBlt");
         }
+    }
+
+    #[test]
+    fn game_detection_parses_steam_files_and_flags_anti_cheat_titles() {
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"        "C:\\Program Files (x86)\\Steam"
+    }
+    "1"
+    {
+        "path"        "D:\\SteamLibrary"
+    }
+}
+"#;
+        let libs = parse_steam_library_paths(vdf);
+        assert_eq!(libs.len(), 2);
+        assert_eq!(libs[1], PathBuf::from(r"D:\SteamLibrary"));
+
+        let acf = r#"
+"AppState"
+{
+    "appid"     "413150"
+    "name"      "Stardew Valley"
+    "installdir" "Stardew Valley"
+}
+"#;
+        let parsed = parse_steam_manifest(acf).unwrap();
+        assert_eq!(parsed.0, "413150");
+        assert_eq!(parsed.1, "Stardew Valley");
+        assert_eq!(parsed.2, "Stardew Valley");
+
+        assert_eq!(match_known_unsafe_title("VALORANT"), Some("Riot Vanguard"));
+        assert_eq!(match_known_unsafe_title("Apex Legends"), Some("EasyAntiCheat"));
+        assert_eq!(match_known_unsafe_title("Stardew Valley"), None);
+        assert_eq!(match_anti_cheat_module("EasyAntiCheat_EOS_Setup.exe"), Some("EasyAntiCheat"));
     }
 }

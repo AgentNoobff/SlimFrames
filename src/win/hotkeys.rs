@@ -7,6 +7,11 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::hotkeys::Binding;
 
+/// Returns whether `text` parses to a valid global hotkey combination.
+pub fn is_valid(text: &str) -> bool {
+    parse(text).is_some()
+}
+
 /// Parses a hotkey string such as "Ctrl+H", "Ctrl + Alt + R", or "F9".
 fn parse(text: &str) -> Option<HotKey> {
     let mut parts: Vec<&str> = text.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -137,5 +142,7 @@ mod tests {
         assert_eq!(parse(""), None);
         assert_eq!(parse("Ctrl+Alt+"), None);
         assert_eq!(parse("Hyper+R"), None);
+        assert!(is_valid("Ctrl+Alt+R"));
+        assert!(!is_valid("Hyper+R"));
     }
 }

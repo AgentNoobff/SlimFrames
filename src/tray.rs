@@ -23,13 +23,12 @@ pub enum TrayCommand {
     SetGameCapture(GameCaptureMode),
     ToggleSmallWindowCapture,
     OpenFolder,
-    OpenConfig,
-    OpenGuide,
+    OpenSettings,
     ReloadConfig,
     Exit,
 }
 
-const ITEMS: [(&str, TrayCommand, bool); 28] = [
+const ITEMS: [(&str, TrayCommand, bool); 27] = [
     ("save_replay", TrayCommand::SaveReplay, false),
     ("record", TrayCommand::ToggleRecording, false),
     ("pause", TrayCommand::TogglePause, false),
@@ -43,7 +42,7 @@ const ITEMS: [(&str, TrayCommand, bool); 28] = [
     ("quality_cqp_18", TrayCommand::SetQuality(Quality::Cqp(18)), true),
     ("quality_cqp_23", TrayCommand::SetQuality(Quality::Cqp(23)), true),
     ("quality_cqp_28", TrayCommand::SetQuality(Quality::Cqp(28)), true),
-    ("quality_edit", TrayCommand::OpenConfig, false),
+    ("quality_edit", TrayCommand::OpenSettings, false),
     ("audio_system", TrayCommand::ToggleSystemAudio, true),
     ("audio_mic", TrayCommand::ToggleMic, true),
     ("audio_mixed", TrayCommand::SetAudioTracks(AudioTracks::Mixed), true),
@@ -54,8 +53,7 @@ const ITEMS: [(&str, TrayCommand, bool); 28] = [
     ("game_off", TrayCommand::SetGameCapture(GameCaptureMode::Off), true),
     ("game_small_windows", TrayCommand::ToggleSmallWindowCapture, true),
     ("open_folder", TrayCommand::OpenFolder, false),
-    ("open_config", TrayCommand::OpenConfig, false),
-    ("open_guide", TrayCommand::OpenGuide, false),
+    ("open_settings", TrayCommand::OpenSettings, false),
     ("reload_config", TrayCommand::ReloadConfig, false),
     ("exit", TrayCommand::Exit, false),
 ];
@@ -140,7 +138,7 @@ impl Tray {
         let quality_cqp_23 = check("quality_cqp_23", "Balanced Quality (CQP 23)", true, false);
         let quality_cqp_28 = check("quality_cqp_28", "Small File Size (CQP 28)", true, false);
         let quality_custom = check("quality_custom", "Custom (None)", false, false);
-        let quality_edit = item("quality_edit", "Configure Custom in settings.json...", true);
+        let quality_edit = item("quality_edit", "Custom in Settings...", true);
         let quality_menu = Submenu::new("Quality", true);
         quality_menu
             .append_items(&[
@@ -192,8 +190,7 @@ impl Tray {
             .map_err(|e| e.to_string())?;
 
         let open_folder = item("open_folder", "Open Output Folder", true);
-        let open_config = item("open_config", "Open Settings (settings.json)", true);
-        let open_guide = item("open_guide", "Open Settings Guide", true);
+        let open_settings = item("open_settings", "Settings...", true);
         let reload_config = item("reload_config", "Reload Settings", true);
         let exit = item("exit", "Exit", true);
 
@@ -213,8 +210,7 @@ impl Tray {
             &game_menu,
             &PredefinedMenuItem::separator(),
             &open_folder,
-            &open_config,
-            &open_guide,
+            &open_settings,
             &reload_config,
             &PredefinedMenuItem::separator(),
             &exit,
@@ -306,7 +302,7 @@ impl Tray {
         let custom_text = match state.quality {
             Quality::BitrateKbps(kbps) => format!("Custom {kbps} kbps"),
             Quality::Cqp(qp) if !matches!(qp, 18 | 23 | 28) => format!("Custom CQP {qp}"),
-            _ => "Custom (via settings.json)".to_owned(),
+            _ => "Custom (via Settings)".to_owned(),
         };
         self.quality_custom.set_text(custom_text);
         self.game_small_windows.set_enabled(state.game_capture != GameCaptureMode::Off);

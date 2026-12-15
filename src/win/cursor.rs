@@ -284,17 +284,31 @@ fn rasterize_cursor(hcursor: HCURSOR) -> Option<(u32, u32, Vec<u8>)> {
     if hcursor.is_invalid() {
         return None;
     }
-    let mut icon = ICONINFO::default();
-    unsafe { GetIconInfo(HICON(hcursor.0), &mut icon) }.ok()?;
-    let (w, h) = icon_dimensions(&icon);
-    unsafe {
-        if !icon.hbmMask.is_invalid() {
-            let _ = DeleteObject(icon.hbmMask.into());
-        }
-        if !icon.hbmColor.is_invalid() {
-            let _ = DeleteObject(icon.hbmColor.into());
-        }
+    rasterize_icon(HICON(hcursor.0), None)
+}
+
+/// Renders `hicon` onto black and white 32-bit DIBs to recover exact premultiplied BGRA alpha.
+pub(crate) fn rasterize_icon(hicon: HICON, target_size: Option<(u32, u32)>) -> Option<(u32, u32, Vec<u8>)> {
+    if hicon.is_invalid() {
+        return None;
     }
+    let (w, h) = match target_size {
+        Some((w, h)) => (w.clamp(1, MAX_CURSOR_DIM), h.clamp(1, MAX_CURSOR_DIM)),
+        None => {
+            let mut icon = ICONINFO::default();
+            unsafe { GetIconInfo(hicon, &mut icon) }.ok()?;
+            let dims = icon_dimensions(&icon);
+            unsafe {
+                if !icon.hbmMask.is_invalid() {
+                    let _ = DeleteObject(icon.hbmMask.into());
+                }
+                if !icon.hbmColor.is_invalid() {
+                    let _ = DeleteObject(icon.hbmColor.into());
+                }
+            }
+            dims
+        }
+    };
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -344,9 +358,9 @@ fn rasterize_cursor(hcursor: HCURSOR) -> Option<(u32, u32, Vec<u8>)> {
         std::ptr::write_bytes(ptr1.cast::<u8>(), 0xFF, bytes_len);
 
         let old = SelectObject(dc, HGDIOBJ(dib0.0));
-        let _ = DrawIconEx(dc, 0, 0, HICON(hcursor.0), w as i32, h as i32, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(dc, 0, 0, hicon, w as i32, h as i32, 0, None, DI_NORMAL);
         SelectObject(dc, HGDIOBJ(dib1.0));
-        let _ = DrawIconEx(dc, 0, 0, HICON(hcursor.0), w as i32, h as i32, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(dc, 0, 0, hicon, w as i32, h as i32, 0, None, DI_NORMAL);
         SelectObject(dc, old);
         let _ = GdiFlush();
 

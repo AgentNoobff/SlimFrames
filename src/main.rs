@@ -8,6 +8,7 @@ mod hotkeys;
 mod media;
 mod mp4;
 mod tray;
+mod ui;
 mod win;
 use win as platform;
 
