@@ -20,7 +20,7 @@ use windows::core::w;
 
 use crate::audio::{Input, InputKind, Mixer};
 use crate::capture::{RecordConfig, Session, SessionOptions, SourceId, resolve_source};
-use crate::config::{self, AudioTracks, Config, Quality, VideoCodec};
+use crate::config::{self, AudioTracks, Config, GameCaptureMode, Quality, VideoCodec};
 use crate::hotkeys::{Binding, GlobalHotkeys};
 use crate::platform::encoder::{Encoder, PendingFile};
 use crate::platform::sys;
@@ -335,11 +335,35 @@ impl Daemon {
                 .to_owned();
                 self.apply_tray_setting(|c| c.audio_tracks = tracks, msg);
             }
+            TrayCommand::SetGameCapture(mode) => {
+                let msg = match mode {
+                    GameCaptureMode::SafeList => "Game capture Safe List",
+                    GameCaptureMode::AllGames => "Game capture All Games",
+                    GameCaptureMode::Off => "Game capture Off",
+                }
+                .to_owned();
+                self.apply_tray_setting(|c| c.game_capture = mode, msg);
+            }
+            TrayCommand::ToggleSmallWindowCapture => {
+                let next = !self.config.game_capture_small_windows;
+                let msg = if next {
+                    "Keep fast capture in small windows"
+                } else {
+                    "Switch small windows to screen capture"
+                }
+                .to_owned();
+                self.apply_tray_setting(|c| c.game_capture_small_windows = next, msg);
+            }
             TrayCommand::OpenFolder => sys::open_folder(&self.config.output_dir),
             TrayCommand::OpenConfig => {
                 self.config.ensure_exists();
                 if let Some(path) = config::path() {
                     sys::open_file(path);
+                }
+            }
+            TrayCommand::OpenGuide => {
+                if let Ok(path) = Config::write_guide() {
+                    sys::open_file(&path);
                 }
             }
             TrayCommand::ReloadConfig => self.reload_config(),
@@ -424,6 +448,10 @@ impl Daemon {
             cursor: self.config.cursor,
             cfr: self.config.cfr,
             game_priority: self.config.game_priority,
+            game_capture: self.config.game_capture,
+            game_capture_small_windows: self.config.game_capture_small_windows,
+            game_capture_apps: self.config.game_capture_apps.clone(),
+            opengl_capture_mode: self.config.opengl_capture_mode,
             record: Some(RecordConfig {
                 codec: self.config.codec,
                 quality: self.config.quality,
@@ -432,6 +460,7 @@ impl Daemon {
                 stretch_16_9: self.config.stretch_16_9,
                 audio_tracks: track_count,
                 region: self.config.region,
+                qsv_low_power: self.config.intel_fast_encode,
             }),
         };
 
@@ -786,6 +815,8 @@ impl Daemon {
             system_audio: self.config.system_audio,
             mic: self.config.mic,
             audio_tracks: self.config.audio_tracks,
+            game_capture: self.config.game_capture,
+            game_capture_small_windows: self.config.game_capture_small_windows,
         });
     }
 

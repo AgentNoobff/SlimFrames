@@ -76,7 +76,7 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 ## Features
 
 - **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, and global hotkeys
-- **GPU-resident video pipeline** captures screens and fullscreen games via DXGI Desktop Duplication (falling back to Windows Graphics Capture for individual windows), converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through Media Foundation (Intel QuickSync, NVIDIA NVENC, AMD AMF, or H.264 software fallback)
+- **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through Intel QuickSync VDEnc or Media Foundation hardware encoders (NVIDIA NVENC, AMD AMF, or H.264 software fallback)
 - **Instant replay and on-demand recording** keeps a rolling 30-second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
 - **Game-first priority mode** keeps normal CPU and WDDM GPU scheduling priority by default (`game_priority`) so recording does not starve foreground games
 - **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, separate MP4 audio tracks, and a built-in limiter
@@ -94,7 +94,7 @@ All hotkeys can be changed or set to `null` in `settings.json` and reloaded live
 
 ## Configuration
 
-Right-click the tray icon and choose **Open Settings (settings.json)** to edit `%APPDATA%\slimframes\settings.json` (or `settings.json` next to `slimframes.exe` in portable mode), then click **Reload Settings**.
+Right-click the tray icon and choose **Open Settings (settings.json)** to edit `%APPDATA%\slimframes\settings.json` (or `settings.json` next to `slimframes.exe` in portable mode), or choose **Open Settings Guide** to read the plain-language guide (`settings-guide.txt`) created in the same folder. Click **Reload Settings** after saving manual edits. You can keep `//` line notes inside `settings.json`, though changing options from the tray menu rewrites the file cleanly and clears custom comments.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -108,8 +108,13 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `quality` | `"Medium"` | Preset (`"Low"`, `"Medium"`, `"High"`), custom bitrate (`{"bitrate_kbps": 15000}`), or constant quality (`{"cqp": 22}`) |
 | `stretch_16_9` | `false` | Stretch narrower sources to fill a 16:9 canvas |
 | `cursor` | `true` | Draw the mouse cursor in captures |
-| `cfr` | `false` | Emit keepalive frames at constant cadence instead of VFR |
+| `cfr` | `false` | Repeat duplicate frames at a constant cadence instead of variable frame rate |
 | `game_priority` | `true` | Keep normal process and GPU priority so games are not preempted |
+| `intel_fast_encode` | `true` | Run H.264 encoding on Intel fixed-function VDEnc hardware instead of 3D shader cores |
+| `game_capture` | `"safe_list"` | In-process fast game capture mode (`"safe_list"`, `"all_games"`, or `"off"`) |
+| `game_capture_small_windows` | `true` | Keep fast game capture active with aspect-fit black bars when a game shrinks into a small window |
+| `game_capture_apps` | `["javaw.exe"]` | Executable list allowed for automatic hooking in `"safe_list"` monitor capture mode |
+| `opengl_capture_mode` | `"auto"` | OpenGL frame transfer method (`"auto"`, `"fast_gpu"`, or `"compatible"`) |
 | `system_audio` | `true` | Capture desktop audio via WASAPI loopback |
 | `system_volume` | `1.0` | System audio gain (`0.0` to `2.0`) |
 | `system_device` | `null` | Specific render device ID, or `null` for Windows default |
@@ -122,6 +127,15 @@ Right-click the tray icon and choose **Open Settings (settings.json)** to edit `
 | `flash_hud` | `true` | Show the capture-excluded status pill |
 | `toast_notifications` | `false` | Show Windows toast notifications on save |
 | `hotkeys` | `Alt+H`, `Ctrl+Alt+R`, `Ctrl+Alt+P` | Global shortcuts for `save_replay`, `record`, `pause`, and `replay` |
+
+## Game Capture and Performance Settings
+
+Windows screen capture forces extra desktop compositor copies on OpenGL games such as Minecraft Java, which hurts frame rates on integrated GPUs. SlimFrames avoids those extra copies by default while keeping normal desktop capture for everything else.
+
+- **How `game_capture` works** When set to `"safe_list"` (default), SlimFrames activates fast in-process OpenGL and Direct3D 10/11/12 capture automatically whenever an allowed app like `javaw.exe` is focused, or when you explicitly target a window via `source`. Choosing `"all_games"` hooks any compatible foreground OpenGL or Direct3D 10/11/12 game, while `"off"` restricts SlimFrames strictly to Windows capture. Known kernel and user-mode anti-cheat modules and services are detected and skipped automatically.
+- **Fullscreen, Alt+Tab, and small windows** During monitor capture, tabbing out of a hooked game returns seamlessly to Desktop Duplication within one or two frames without splitting your MP4 or stopping your replay buffer. When you shrink a hooked game into a small floating window (such as pressing `F11` in Minecraft), `"game_capture_small_windows": true` keeps fast game capture active and fits the game into your output resolution with clean black bars. Setting it to `false` switches back to Windows screen capture so your taskbar and background apps remain visible around the small window.
+- **OpenGL transfer (`opengl_capture_mode`)** `"auto"` picks `"fast_gpu"` (Direct3D-OpenGL texture sharing) when supported and falls back to `"compatible"` (buffered transfers). `"fast_gpu"` gives the lowest GPU usage and highest throughput at 1080p on both Intel integrated graphics and NVIDIA/AMD GPUs. `"compatible"` can smooth frame pacing (1% lows) at 720p uncapped FPS on older Intel drivers at the cost of extra memory bandwidth at 1080p.
+- **Intel Fast Encode (`intel_fast_encode`) and `game_priority`** Enabling `intel_fast_encode` moves QuickSync H.264 off 3D Execution Units onto Intel's dedicated fixed-function VDEnc engine, and `game_priority` keeps SlimFrames from preempting foreground games on Windows GPU scheduling.
 
 ## Codec Guide
 
@@ -158,7 +172,7 @@ cargo build --release --locked
 
 The release executable is written to `target\release\slimframes.exe`.
 
-To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `mic`, `separate`, `both`, `noaudio`, `window=TEXT`).
+To run a headless capture and replay smoke test without launching the tray daemon, pass `--selftest` followed by duration in seconds, output path, and optional flags (`pause`, `720`, `replay`, `cfr`, `region`, `hevc`, `av1`, `cqp=N`, `bitrate=KBPS`, `mic`, `separate`, `both`, `noaudio`, `nocursor`, `nohook`, `hookall`, `pbo`, `interop`, `nosmallhook`, `window=TEXT`).
 
 ```powershell
 .\slimframes.exe --selftest 4 .\selftest.mp4 replay

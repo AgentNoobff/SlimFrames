@@ -13,6 +13,8 @@ categories = ["multimedia::video", "os::windows-apis"]
 [dependencies]
 dirs = "7.0.0"
 global-hotkey = "0.10.0"
+hook-ipc = { path = "crates/hook-ipc" }
+miniz_oxide = "0.9.1"
 # Required by windows-capture.
 parking_lot = "0.12.5"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -31,10 +33,14 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -54,4 +60,5 @@ strip = true
 panic = "abort"
 
 [build-dependencies]
+miniz_oxide = "0.9.1"
 winresource = "0.1.34"

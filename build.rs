@@ -218,12 +218,83 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 "#;
 
+const BLIT_VS_HLSL: &str = r#"
+cbuffer BlitParams : register(b0) {
+    float4 ndc;
+    float flip_y;
+    float3 pad;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    float2 corner = float2(id & 1, id >> 1);
+    VSOut o;
+    o.pos = float4(ndc.xy + corner * ndc.zw, 0.0, 1.0);
+    o.uv  = float2(corner.x, lerp(corner.y, 1.0 - corner.y, flip_y));
+    return o;
+}
+"#;
+
+const BLIT_PS_HLSL: &str = r#"
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 c = tex.Sample(samp, uv);
+    return float4(c.rgb, 1.0);
+}
+"#;
+
+fn build_hook_dll(out: &PathBuf) {
+    println!("cargo:rerun-if-changed=crates/hook/Cargo.toml");
+    println!("cargo:rerun-if-changed=crates/hook/Cargo.lock");
+    println!("cargo:rerun-if-changed=crates/hook/src");
+    println!("cargo:rerun-if-changed=crates/hook-ipc/Cargo.toml");
+    println!("cargo:rerun-if-changed=crates/hook-ipc/src");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let hook_dir = manifest_dir.join("crates").join("hook");
+    let target_dir = out.join("hook-target");
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.current_dir(&hook_dir)
+        .args(["build", "--release", "--locked", "--target-dir"])
+        .arg(&target_dir);
+    for key in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CLIPPY_ARGS",
+        "CARGO_TARGET_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
+    let status = cmd.status().expect("launch cargo build for slimframes_hook");
+    assert!(status.success(), "slimframes_hook release build failed");
+
+    let dll_path = target_dir.join("release").join("slimframes_hook.dll");
+    let raw = fs::read(&dll_path).expect("read compiled slimframes_hook.dll");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &raw {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 9);
+    fs::write(out.join("slimframes_hook.dll.zlib"), compressed).unwrap();
+    fs::write(out.join("hook_dll_hash.txt"), format!("{hash:016x}")).unwrap();
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    build_hook_dll(&out);
     fs::write(out.join("icon64.rgba"), render(64)).unwrap();
     fs::write(out.join("cursor_vs.dxbc"), compile_hlsl(CURSOR_VS_HLSL, c"main", c"vs_4_0")).unwrap();
     fs::write(out.join("cursor_ps.dxbc"), compile_hlsl(CURSOR_PS_HLSL, c"main", c"ps_4_0")).unwrap();
+    fs::write(out.join("blit_vs.dxbc"), compile_hlsl(BLIT_VS_HLSL, c"main", c"vs_4_0")).unwrap();
+    fs::write(out.join("blit_ps.dxbc"), compile_hlsl(BLIT_PS_HLSL, c"main", c"ps_4_0")).unwrap();
     let ico_path = out.join("icon.ico");
     fs::write(&ico_path, ico(&[16, 24, 32, 48, 64, 256])).unwrap();
 

@@ -38,7 +38,7 @@ fn main() {
 
 /// Records the first monitor plus system audio without UI, using the same GPU pipeline as the daemon.
 ///
-/// Usage is `--selftest [seconds] [out.mp4] [pause] [720] [replay] [region] [hevc|av1] [cqp=N|bitrate=KBPS] [mic] [separate|both] [noaudio] [window=TEXT]`.
+/// Usage is `--selftest [seconds] [out.mp4] [pause] [720] [replay] [region] [hevc|av1] [cqp=N|bitrate=KBPS] [mic] [separate|both] [noaudio] [noqsvlp] [window=TEXT]`.
 fn selftest(args: &[String]) -> Result<(), String> {
     let seconds = selftest_seconds(args.first().map(String::as_str));
     let out = args.get(1).map_or_else(|| PathBuf::from("selftest.mp4"), PathBuf::from);
@@ -63,6 +63,23 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let use_mic = args.iter().any(|a| a == "mic");
     let separate = args.iter().any(|a| a == "separate");
     let both = args.iter().any(|a| a == "both");
+    let qsv_low_power = !args.iter().any(|a| a == "noqsvlp");
+    let game_capture = if args.iter().any(|a| a == "nohook") {
+        config::GameCaptureMode::Off
+    } else if args.iter().any(|a| a == "hookall") {
+        config::GameCaptureMode::AllGames
+    } else {
+        config::GameCaptureMode::SafeList
+    };
+    let opengl_capture_mode = if args.iter().any(|a| a == "pbo") {
+        config::OpenGlCaptureMode::Compatible
+    } else if args.iter().any(|a| a == "interop") {
+        config::OpenGlCaptureMode::FastGpu
+    } else {
+        config::OpenGlCaptureMode::Auto
+    };
+    let game_capture_small_windows = !args.iter().any(|a| a == "nosmallhook");
+    let cursor = !args.iter().any(|a| a == "nocursor");
 
     let window = args.iter().find_map(|a| a.strip_prefix("window="));
     let source = capture::list_sources()
@@ -93,9 +110,13 @@ fn selftest(args: &[String]) -> Result<(), String> {
         capture::SessionOptions {
             source: source.id,
             fps: 60,
-            cursor: true,
+            cursor,
             cfr,
             game_priority: true,
+            game_capture,
+            game_capture_small_windows,
+            game_capture_apps: config::default_game_capture_apps(),
+            opengl_capture_mode,
             record: Some(capture::RecordConfig {
                 codec,
                 quality,
@@ -104,6 +125,7 @@ fn selftest(args: &[String]) -> Result<(), String> {
                 stretch_16_9: false,
                 audio_tracks: tracks.len(),
                 region,
+                qsv_low_power,
             }),
         },
         None,
@@ -142,7 +164,9 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let captured = session.shared.frames.load(std::sync::atomic::Ordering::Relaxed);
     let sizes = *session.shared.sizes.lock().unwrap();
     let fallback = session.shared.fallback_notice.lock().unwrap().take();
+    let shared_ref = session.shared.clone();
     let (encoder, err) = session.stop();
+    let hook_stats = shared_ref.hook_stats.lock().unwrap().take();
     let encoder = encoder.ok_or_else(|| err.unwrap_or_else(|| "no frames captured".into()))?;
     let (encoded, lagged) = encoder.stats();
     let encoder_name = encoder.name().to_owned();
@@ -155,6 +179,9 @@ fn selftest(args: &[String]) -> Result<(), String> {
     println!("source: {}", source.label);
     println!("sizes (capture, output): {sizes:?}");
     println!("codec: {}  encoder: {encoder_name}", active_codec.label());
+    if let Some((api, swaps)) = hook_stats {
+        println!("hook: {api}  game_swaps: {swaps}");
+    }
     if let Some(msg) = fallback {
         println!("fallback: {msg}");
     }

@@ -1,6 +1,6 @@
 //! Capture sources, recording settings, and placement helpers.
 
-use crate::config::{Quality, Region, Resolution, SourceTarget, VideoCodec};
+use crate::config::{GameCaptureMode, OpenGlCaptureMode, Quality, Region, Resolution, SourceTarget, VideoCodec};
 pub use crate::platform::capture::{Session, list_sources};
 
 /// Returns the part of a `size` source that is recorded or captured (all of it without a region).
@@ -58,6 +58,7 @@ pub struct RecordConfig {
     pub stretch_16_9: bool,
     pub audio_tracks: usize,
     pub region: Option<Region>,
+    pub qsv_low_power: bool,
 }
 
 pub struct SessionOptions {
@@ -66,6 +67,10 @@ pub struct SessionOptions {
     pub cursor: bool,
     pub cfr: bool,
     pub game_priority: bool,
+    pub game_capture: GameCaptureMode,
+    pub game_capture_small_windows: bool,
+    pub game_capture_apps: Vec<String>,
+    pub opengl_capture_mode: OpenGlCaptureMode,
     pub record: Option<RecordConfig>,
 }
 

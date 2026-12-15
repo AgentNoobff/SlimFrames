@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::{AudioTracks, Quality, VideoCodec};
+use crate::config::{AudioTracks, GameCaptureMode, Quality, VideoCodec};
 use crate::platform::encoder::CodecSupport;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,13 +20,16 @@ pub enum TrayCommand {
     ToggleSystemAudio,
     ToggleMic,
     SetAudioTracks(AudioTracks),
+    SetGameCapture(GameCaptureMode),
+    ToggleSmallWindowCapture,
     OpenFolder,
     OpenConfig,
+    OpenGuide,
     ReloadConfig,
     Exit,
 }
 
-const ITEMS: [(&str, TrayCommand, bool); 23] = [
+const ITEMS: [(&str, TrayCommand, bool); 28] = [
     ("save_replay", TrayCommand::SaveReplay, false),
     ("record", TrayCommand::ToggleRecording, false),
     ("pause", TrayCommand::TogglePause, false),
@@ -46,8 +49,13 @@ const ITEMS: [(&str, TrayCommand, bool); 23] = [
     ("audio_mixed", TrayCommand::SetAudioTracks(AudioTracks::Mixed), true),
     ("audio_separate", TrayCommand::SetAudioTracks(AudioTracks::Separate), true),
     ("audio_both", TrayCommand::SetAudioTracks(AudioTracks::MixedAndSeparate), true),
+    ("game_safe_list", TrayCommand::SetGameCapture(GameCaptureMode::SafeList), true),
+    ("game_all_games", TrayCommand::SetGameCapture(GameCaptureMode::AllGames), true),
+    ("game_off", TrayCommand::SetGameCapture(GameCaptureMode::Off), true),
+    ("game_small_windows", TrayCommand::ToggleSmallWindowCapture, true),
     ("open_folder", TrayCommand::OpenFolder, false),
     ("open_config", TrayCommand::OpenConfig, false),
+    ("open_guide", TrayCommand::OpenGuide, false),
     ("reload_config", TrayCommand::ReloadConfig, false),
     ("exit", TrayCommand::Exit, false),
 ];
@@ -67,6 +75,8 @@ pub struct TrayState {
     pub system_audio: bool,
     pub mic: bool,
     pub audio_tracks: AudioTracks,
+    pub game_capture: GameCaptureMode,
+    pub game_capture_small_windows: bool,
 }
 
 pub struct Tray {
@@ -91,6 +101,10 @@ pub struct Tray {
     audio_mixed: CheckMenuItem,
     audio_separate: CheckMenuItem,
     audio_both: CheckMenuItem,
+    game_safe_list: CheckMenuItem,
+    game_all_games: CheckMenuItem,
+    game_off: CheckMenuItem,
+    game_small_windows: CheckMenuItem,
     checks_dirty: Arc<AtomicBool>,
     idle_icon: Icon,
     recording_icon: Icon,
@@ -113,18 +127,18 @@ impl Tray {
         let pause = item("pause", "Pause Recording", false);
         let replay = item("replay", "Start Replay Buffer", true);
 
-        let codec_h264 = check("codec_h264", "H.264 (Compatible)", true, true);
+        let codec_h264 = check("codec_h264", "H.264 (Best Compatibility)", true, true);
         let codec_hevc = check("codec_hevc", "HEVC (Unavailable)", false, false);
         let codec_av1 = check("codec_av1", "AV1 (Unavailable)", false, false);
         let codec_menu = Submenu::new("Codec", true);
         codec_menu.append_items(&[&codec_h264, &codec_hevc, &codec_av1]).map_err(|e| e.to_string())?;
 
-        let quality_low = check("quality_low", "Low", true, false);
-        let quality_medium = check("quality_medium", "Medium", true, true);
-        let quality_high = check("quality_high", "High", true, false);
-        let quality_cqp_18 = check("quality_cqp_18", "CQP 18 (Near Lossless)", true, false);
-        let quality_cqp_23 = check("quality_cqp_23", "CQP 23 (Balanced)", true, false);
-        let quality_cqp_28 = check("quality_cqp_28", "CQP 28 (Compact)", true, false);
+        let quality_low = check("quality_low", "Low (Compact)", true, false);
+        let quality_medium = check("quality_medium", "Medium (Balanced)", true, true);
+        let quality_high = check("quality_high", "High (Sharp)", true, false);
+        let quality_cqp_18 = check("quality_cqp_18", "Sharp Quality (Near Lossless, CQP 18)", true, false);
+        let quality_cqp_23 = check("quality_cqp_23", "Balanced Quality (CQP 23)", true, false);
+        let quality_cqp_28 = check("quality_cqp_28", "Small File Size (CQP 28)", true, false);
         let quality_custom = check("quality_custom", "Custom (None)", false, false);
         let quality_edit = item("quality_edit", "Configure Custom in settings.json...", true);
         let quality_menu = Submenu::new("Quality", true);
@@ -162,8 +176,24 @@ impl Tray {
             ])
             .map_err(|e| e.to_string())?;
 
+        let game_safe_list = check("game_safe_list", "Fast Game Capture (Safe List)", true, true);
+        let game_all_games = check("game_all_games", "Fast Game Capture (All Games)", true, false);
+        let game_off = check("game_off", "Off (Windows Capture Only)", true, false);
+        let game_small_windows = check("game_small_windows", "Keep Fast Capture in Small Windows", true, true);
+        let game_menu = Submenu::new("Game Capture", true);
+        game_menu
+            .append_items(&[
+                &game_safe_list,
+                &game_all_games,
+                &game_off,
+                &PredefinedMenuItem::separator(),
+                &game_small_windows,
+            ])
+            .map_err(|e| e.to_string())?;
+
         let open_folder = item("open_folder", "Open Output Folder", true);
         let open_config = item("open_config", "Open Settings (settings.json)", true);
+        let open_guide = item("open_guide", "Open Settings Guide", true);
         let reload_config = item("reload_config", "Reload Settings", true);
         let exit = item("exit", "Exit", true);
 
@@ -180,9 +210,11 @@ impl Tray {
             &codec_menu,
             &quality_menu,
             &audio_menu,
+            &game_menu,
             &PredefinedMenuItem::separator(),
             &open_folder,
             &open_config,
+            &open_guide,
             &reload_config,
             &PredefinedMenuItem::separator(),
             &exit,
@@ -232,6 +264,10 @@ impl Tray {
             audio_mixed,
             audio_separate,
             audio_both,
+            game_safe_list,
+            game_all_games,
+            game_off,
+            game_small_windows,
             checks_dirty,
             idle_icon,
             recording_icon,
@@ -273,6 +309,7 @@ impl Tray {
             _ => "Custom (via settings.json)".to_owned(),
         };
         self.quality_custom.set_text(custom_text);
+        self.game_small_windows.set_enabled(state.game_capture != GameCaptureMode::Off);
 
         self.sync_checks(&state);
 
@@ -309,6 +346,11 @@ impl Tray {
         self.audio_mixed.set_checked(state.audio_tracks == AudioTracks::Mixed);
         self.audio_separate.set_checked(state.audio_tracks == AudioTracks::Separate);
         self.audio_both.set_checked(state.audio_tracks == AudioTracks::MixedAndSeparate);
+
+        self.game_safe_list.set_checked(state.game_capture == GameCaptureMode::SafeList);
+        self.game_all_games.set_checked(state.game_capture == GameCaptureMode::AllGames);
+        self.game_off.set_checked(state.game_capture == GameCaptureMode::Off);
+        self.game_small_windows.set_checked(state.game_capture_small_windows);
     }
 }
 

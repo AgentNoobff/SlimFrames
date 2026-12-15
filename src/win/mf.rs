@@ -7,14 +7,24 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_FAIL, LUID, RECT};
+use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_VIDEO_COLOR,
-    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, ID3D11DeviceContext, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
+    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
@@ -24,7 +34,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoEncodeFrameTypeQP, CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform, MF_E_NO_EVENTS_AVAILABLE,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform,
+    MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_EVENT_FLAG_NO_WAIT,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
@@ -84,6 +95,8 @@ fn pack(high: u32, low: u32) -> u64 {
 struct Processor {
     video_device: ID3D11VideoDevice,
     context: ID3D11VideoContext,
+    context1: Option<ID3D11VideoContext1>,
+    supports_mirror: bool,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
 }
@@ -96,7 +109,9 @@ impl Processor {
     fn new(device: &ID3D11Device, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
         unsafe {
             let video_device: ID3D11VideoDevice = device.cast()?;
-            let context: ID3D11VideoContext = device.GetImmediateContext()?.cast()?;
+            let imm = device.GetImmediateContext()?;
+            let context: ID3D11VideoContext = imm.cast()?;
+            let context1: Option<ID3D11VideoContext1> = imm.cast().ok();
             let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -109,12 +124,24 @@ impl Processor {
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
+            let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            let supports_mirror = context1.is_some()
+                && enumerator.GetVideoProcessorCaps(&mut caps).is_ok()
+                && (caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR.0 as u32 != 0);
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full_rect(input)));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full_rect(output)));
             context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&full_rect(output)));
-            Ok(Self { video_device, context, enumerator, processor })
+            Ok(Self { video_device, context, context1, supports_mirror, enumerator, processor })
+        }
+    }
+
+    fn set_mirror(&self, flip_y: bool) {
+        if self.supports_mirror
+            && let Some(ctx1) = &self.context1
+        {
+            unsafe { ctx1.VideoProcessorSetStreamMirror(&self.processor, 0, flip_y, false, flip_y) };
         }
     }
 
@@ -163,8 +190,10 @@ struct DirectPipeline {
     source_size: (u32, u32),
     src_rect: RECT,
     dst_rect: RECT,
+    flip_y: bool,
     processor: Processor,
     outputs: Vec<ID3D11VideoProcessorOutputView>,
+    cached_inputs: Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
 }
 
 /// Converts BGRA frames (either from the staging canvas or directly from a capture texture)
@@ -175,11 +204,12 @@ pub struct Converter {
     processor: Processor,
     input: ID3D11VideoProcessorInputView,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    canvas_flip_y: bool,
     direct: Option<DirectPipeline>,
 }
 
 impl Converter {
-    pub fn new(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize, align_16: bool) -> Result<Self> {
         let processor = Processor::new(device, input, output)?;
         // Full-range RGB input to BT.709 limited-range YCbCr output.
         let rgb_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
@@ -191,7 +221,7 @@ impl Converter {
         let input = processor.input_view(canvas)?;
         let mut outputs = Vec::with_capacity(count);
         for _ in 0..count {
-            let texture = nv12_texture(device, output)?;
+            let texture = nv12_texture(device, output, align_16)?;
             let view = processor.output_view(&texture)?;
             outputs.push((texture, view));
         }
@@ -201,8 +231,20 @@ impl Converter {
             processor,
             input,
             outputs,
+            canvas_flip_y: false,
             direct: None,
         })
+    }
+
+    pub fn supports_mirror(&self) -> bool {
+        self.processor.supports_mirror
+    }
+
+    pub fn set_canvas_mirror(&mut self, flip_y: bool) {
+        if self.canvas_flip_y != flip_y {
+            self.processor.set_mirror(flip_y);
+            self.canvas_flip_y = flip_y;
+        }
     }
 
     /// Converts the canvas into output texture `slot`.
@@ -211,7 +253,7 @@ impl Converter {
     }
 
     /// Converts `source` directly into NV12 `slot` using `src_rect` and `dst_rect` with black
-    /// background fill, creating and immediately dropping a transient input view on `source`.
+    /// background fill, reusing cached input views across rotating capture/hook ring textures.
     pub fn convert_direct(
         &mut self,
         slot: usize,
@@ -219,9 +261,13 @@ impl Converter {
         source_size: (u32, u32),
         src_rect: RECT,
         dst_rect: RECT,
+        flip_y: bool,
     ) -> Result<()> {
         if self.direct.as_ref().is_none_or(|d| d.source_size != source_size) {
             let processor = Processor::new(&self.device, source_size, self.output_size)?;
+            if flip_y && !processor.supports_mirror {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
             let rgb_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             let bt709_limited = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
             let black = D3D11_VIDEO_COLOR {
@@ -237,12 +283,24 @@ impl Converter {
                 ctx.VideoProcessorSetStreamSourceRect(p, 0, true, Some(&src_rect));
                 ctx.VideoProcessorSetStreamDestRect(p, 0, true, Some(&dst_rect));
             }
+            processor.set_mirror(flip_y);
             let mut outputs = Vec::with_capacity(self.outputs.len());
             for (tex, _) in &self.outputs {
                 outputs.push(processor.output_view(tex)?);
             }
-            self.direct = Some(DirectPipeline { source_size, src_rect, dst_rect, processor, outputs });
+            self.direct = Some(DirectPipeline {
+                source_size,
+                src_rect,
+                dst_rect,
+                flip_y,
+                processor,
+                outputs,
+                cached_inputs: Vec::with_capacity(4),
+            });
         } else if let Some(direct) = self.direct.as_mut() {
+            if flip_y && !direct.processor.supports_mirror {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
             unsafe {
                 let (ctx, p) = (&direct.processor.context, &direct.processor.processor);
                 if direct.src_rect != src_rect {
@@ -254,12 +312,24 @@ impl Converter {
                     direct.dst_rect = dst_rect;
                 }
             }
+            if direct.flip_y != flip_y {
+                direct.processor.set_mirror(flip_y);
+                direct.flip_y = flip_y;
+            }
         }
-        let direct = self.direct.as_ref().expect("direct pipeline initialized");
-        let input = direct.processor.input_view(source)?;
-        let result = direct.processor.blit(&input, &direct.outputs[slot]);
-        drop(input);
-        result
+        let direct = self.direct.as_mut().expect("direct pipeline initialized");
+        let key = source.as_raw() as usize;
+        let idx = if let Some(pos) = direct.cached_inputs.iter().position(|(k, _, _)| *k == key) {
+            pos
+        } else {
+            let view = direct.processor.input_view(source)?;
+            if direct.cached_inputs.len() >= 4 {
+                direct.cached_inputs.remove(0);
+            }
+            direct.cached_inputs.push((key, source.clone(), view));
+            direct.cached_inputs.len() - 1
+        };
+        direct.processor.blit(&direct.cached_inputs[idx].2, &direct.outputs[slot])
     }
 
     #[cfg(test)]
@@ -322,10 +392,165 @@ impl Scaler {
     }
 }
 
-fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<ID3D11Texture2D> {
+const BLIT_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blit_vs.dxbc"));
+const BLIT_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blit_ps.dxbc"));
+
+/// Fallback quad blit used only when vertical flip is needed without VEBOX mirror support.
+pub struct BlitFlip {
+    device: ID3D11Device,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    cached_srvs: Vec<(usize, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+}
+
+impl BlitFlip {
+    pub fn new(device: &ID3D11Device) -> Result<Self> {
+        unsafe {
+            let mut vs = None;
+            device.CreateVertexShader(BLIT_VS_DXBC, None, Some(&mut vs))?;
+            let vs = vs.expect("CreateVertexShader returned no shader");
+
+            let mut ps = None;
+            device.CreatePixelShader(BLIT_PS_DXBC, None, Some(&mut ps))?;
+            let ps = ps.expect("CreatePixelShader returned no shader");
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cb = None;
+            device.CreateBuffer(&cb_desc, None, Some(&mut cb))?;
+            let cb = cb.expect("CreateBuffer returned no constant buffer");
+
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            };
+            let mut sampler = None;
+            device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+            let sampler = sampler.expect("CreateSamplerState returned no state");
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                FrontCounterClockwise: false.into(),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: false.into(),
+                ScissorEnable: false.into(),
+                MultisampleEnable: false.into(),
+                AntialiasedLineEnable: false.into(),
+            };
+            let mut rasterizer = None;
+            device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
+            let rasterizer = rasterizer.expect("CreateRasterizerState returned no state");
+
+            Ok(Self {
+                device: device.clone(),
+                vs,
+                ps,
+                cb,
+                sampler,
+                rasterizer,
+                cached_srvs: Vec::with_capacity(4),
+            })
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        target: &ID3D11RenderTargetView,
+        canvas_size: (u32, u32),
+        source: &ID3D11Texture2D,
+        placed: RECT,
+        flip_y: bool,
+    ) -> Result<()> {
+        let key = source.as_raw() as usize;
+        let idx = if let Some(pos) = self.cached_srvs.iter().position(|(k, _, _)| *k == key) {
+            pos
+        } else {
+            let mut srv = None;
+            unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut srv))? };
+            if self.cached_srvs.len() >= 4 {
+                self.cached_srvs.remove(0);
+            }
+            self.cached_srvs.push((
+                key,
+                source.clone(),
+                srv.expect("CreateShaderResourceView returned no view"),
+            ));
+            self.cached_srvs.len() - 1
+        };
+        let srv = self.cached_srvs[idx].2.clone();
+        let (cw, ch) = (canvas_size.0.max(1) as f32, canvas_size.1.max(1) as f32);
+        let ndc = [
+            (placed.left as f32 / cw) * 2.0 - 1.0,
+            1.0 - (placed.top as f32 / ch) * 2.0,
+            ((placed.right - placed.left) as f32 / cw) * 2.0,
+            -((placed.bottom - placed.top) as f32 / ch) * 2.0,
+            if flip_y { 1.0f32 } else { 0.0f32 },
+            0.0,
+            0.0,
+            0.0,
+        ];
+        unsafe {
+            if placed.left != 0 || placed.top != 0 || placed.right != canvas_size.0 as i32 || placed.bottom != canvas_size.1 as i32 {
+                ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(ndc.as_ptr(), mapped.pData.cast::<f32>(), 8);
+            ctx.Unmap(&self.cb, 0);
+
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: cw,
+                Height: ch,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.RSSetState(&self.rasterizer);
+            ctx.RSSetViewports(Some(std::slice::from_ref(&viewport)));
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            ctx.Draw(4, 0);
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+}
+
+fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32), align_16: bool) -> Result<ID3D11Texture2D> {
+    let (tw, th) = if align_16 { (w.next_multiple_of(16), h.next_multiple_of(16)) } else { (w, h) };
     let mut desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
+        Width: tw,
+        Height: th,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_NV12,
@@ -387,6 +612,7 @@ pub struct VideoEncoder {
     draining: Cell<bool>,
     codec: Option<ICodecAPI>,
     provides_samples: bool,
+    input_buffers: Vec<IMFMediaBuffer>,
     _manager: Option<IMFDXGIDeviceManager>,
     pub name: String,
     /// Dropped last so the MFT shuts down after all other COM references are released.
@@ -513,6 +739,7 @@ impl VideoEncoder {
                 codec,
                 mft,
                 provides_samples,
+                input_buffers: Vec::new(),
                 _manager: manager,
                 name,
                 _activated: activated,
@@ -536,6 +763,36 @@ impl VideoEncoder {
             Err(e) => return Err(e),
         };
         decode_event(&event).map(Some)
+    }
+
+    /// Pre-allocates DXGI surface buffer wrappers for the NV12 ring to avoid per-frame COM churn.
+    pub fn bind_textures(&mut self, textures: &[ID3D11Texture2D]) -> Result<()> {
+        self.input_buffers.clear();
+        self.input_buffers.reserve(textures.len());
+        unsafe {
+            for texture in textures {
+                let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+                buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+                self.input_buffers.push(buffer);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands an NV12 frame at `slot` to the encoder (only after a `NeedInput` event).
+    pub fn push_slot(&self, slot: usize, texture: &ID3D11Texture2D, time: i64, duration: i64) -> Result<()> {
+        if let Some(buffer) = self.input_buffers.get(slot) {
+            unsafe {
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(buffer)?;
+                sample.SetSampleTime(time)?;
+                sample.SetSampleDuration(duration)?;
+                self.mft.ProcessInput(0, &sample, 0)?;
+            }
+            self.next.set(VideoEvent::HaveOutput);
+            return Ok(());
+        }
+        self.push(texture, time, duration)
     }
 
     /// Hands an NV12 frame to the encoder (only after a `NeedInput` event).
@@ -1178,7 +1435,7 @@ mod tests {
             };
             let mut canvas = None;
             device.CreateTexture2D(&desc, None, Some(&mut canvas)).ok()?;
-            match Converter::new(&device, &canvas?, size, size, 1) {
+            match Converter::new(&device, &canvas?, size, size, 1, false) {
                 Ok(converter) => Some((device, converter)),
                 Err(e) => {
                     eprintln!("skipped, no GPU video processor: {e}");
@@ -1189,13 +1446,14 @@ mod tests {
     }
 
     /// Encodes `frames` frames of the canvas, drains the encoder, and returns the packets.
-    fn encode(encoder: &VideoEncoder, converter: &Converter, frames: i64, fps: i64) -> Vec<Packet> {
+    fn encode(encoder: &mut VideoEncoder, converter: &Converter, frames: i64, fps: i64) -> Vec<Packet> {
+        encoder.bind_textures(&converter.textures()).unwrap();
         let (mut sent, mut packets) = (0, Vec::new());
         loop {
             match encoder.next_event().unwrap() {
                 VideoEvent::NeedInput if sent < frames => {
                     converter.convert(0).unwrap();
-                    encoder.push(converter.texture(0), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
+                    encoder.push_slot(0, converter.texture(0), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
                     sent += 1;
                 }
                 VideoEvent::NeedInput => encoder.drain().unwrap(),
@@ -1228,8 +1486,8 @@ mod tests {
             let Some((device, converter)) = gpu(SIZE) else { return };
             let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
             let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
-            let h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
-            let packets = encode(&h264, &converter, FRAMES, 30);
+            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
+            let packets = encode(&mut h264, &converter, FRAMES, 30);
             assert_eq!(packets.len(), FRAMES as usize);
             assert!(packets[0].key);
             assert!(h264.output_type().is_ok());
@@ -1289,8 +1547,8 @@ mod tests {
             let Some((device, converter)) = gpu(SIZE) else { return };
             let activate = software_encoders_h264().unwrap().into_iter().next().expect("no software H.264 encoder");
             let rc = RateControl::Vbr { bitrate_bps: 1_000_000 };
-            let h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
-            let packets = encode(&h264, &converter, 5, 30);
+            let mut h264 = VideoEncoder::open(&device, &activate, false, VideoCodec::H264, SIZE, 30, rc, 2).unwrap();
+            let packets = encode(&mut h264, &converter, 5, 30);
             let out_type = h264.output_type().unwrap();
             let mut aacs = [Aac::new().unwrap(), Aac::new().unwrap(), Aac::new().unwrap()];
             let audio_types = [
@@ -1370,9 +1628,9 @@ mod tests {
                     return;
                 };
                 let rc = RateControl::Vbr { bitrate_bps: 12_000_000 };
-                let h264 = VideoEncoder::open(&device, &activate, true, VideoCodec::H264, SIZE, 60, rc, 2).unwrap();
+                let mut h264 = VideoEncoder::open(&device, &activate, true, VideoCodec::H264, SIZE, 60, rc, 2).unwrap();
                 let aac = Aac::new().unwrap();
-                assert_eq!(encode(&h264, &converter, 30, 60).len(), 30);
+                assert_eq!(encode(&mut h264, &converter, 30, 60).len(), 30);
                 drop((h264, aac, converter, activate, device));
                 used.push(gpu_memory(&probe));
             }

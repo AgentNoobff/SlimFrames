@@ -223,6 +223,52 @@ impl Default for Hotkeys {
     }
 }
 
+/// How in-process game capture hooks are chosen during monitor and window capture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameCaptureMode {
+    #[default]
+    #[serde(alias = "allowlist")]
+    SafeList,
+    #[serde(alias = "auto")]
+    AllGames,
+    #[serde(alias = "disabled")]
+    Off,
+}
+
+fn deserialize_game_capture<'de, D>(deserializer: D) -> Result<GameCaptureMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Mode(GameCaptureMode),
+        Flag(bool),
+    }
+    match Raw::deserialize(deserializer)? {
+        Raw::Mode(m) => Ok(m),
+        Raw::Flag(true) => Ok(GameCaptureMode::SafeList),
+        Raw::Flag(false) => Ok(GameCaptureMode::Off),
+    }
+}
+
+/// Capture backend used inside hooked OpenGL applications such as Minecraft Java.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenGlCaptureMode {
+    #[default]
+    Auto,
+    #[serde(alias = "interop")]
+    FastGpu,
+    #[serde(alias = "pbo")]
+    Compatible,
+}
+
+pub fn default_game_capture_apps() -> Vec<String> {
+    vec!["javaw.exe".to_owned()]
+}
+
 pub const MAX_VOLUME: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,6 +294,21 @@ pub struct Config {
     pub cfr: bool,
     /// Favor game FPS and GPU scheduling over aggressive capture preemption.
     pub game_priority: bool,
+    /// Use Intel fixed-function LowPower (VDEnc) H.264 encoder when available on Intel GPUs.
+    #[serde(alias = "qsv_low_power")]
+    pub intel_fast_encode: bool,
+    /// In-process OpenGL and Direct3D game capture policy.
+    #[serde(alias = "game_hook_mode", deserialize_with = "deserialize_game_capture")]
+    pub game_capture: GameCaptureMode,
+    /// Keep fast game capture active when a monitor-captured game runs in a small window.
+    #[serde(alias = "hook_small_windows")]
+    pub game_capture_small_windows: bool,
+    /// Executables hooked automatically in `safe_list` monitor capture mode.
+    #[serde(alias = "game_hook_allowlist")]
+    pub game_capture_apps: Vec<String>,
+    /// Backend selection for hooked OpenGL games (`auto`, `fast_gpu`, `compatible`).
+    #[serde(alias = "gl_capture_backend")]
+    pub opengl_capture_mode: OpenGlCaptureMode,
     /// Capture desktop/game audio via WASAPI loopback.
     pub system_audio: bool,
     pub system_volume: f32,
@@ -288,6 +349,11 @@ impl Default for Config {
             cursor: true,
             cfr: false,
             game_priority: true,
+            intel_fast_encode: true,
+            game_capture: GameCaptureMode::SafeList,
+            game_capture_small_windows: true,
+            game_capture_apps: default_game_capture_apps(),
+            opengl_capture_mode: OpenGlCaptureMode::Auto,
             system_audio: true,
             system_volume: 1.0,
             system_device: None,
@@ -335,12 +401,31 @@ impl Config {
         path().map_or_else(Self::default, Self::load_from)
     }
 
-    /// Writes `settings.json` on first run if it does not exist yet so the user can edit it.
+    /// Writes `settings.json` and `settings-guide.txt` on first run if they do not exist yet.
     pub fn ensure_exists(&mut self) {
         let Some(p) = path() else { return };
         if !p.exists() {
             let _ = self.save_to(p);
         }
+        let guide = p.with_file_name("settings-guide.txt");
+        if !guide.exists() {
+            let _ = Self::write_guide_to(&guide);
+        }
+    }
+
+    pub fn guide_path() -> Option<PathBuf> {
+        Some(path()?.with_file_name("settings-guide.txt"))
+    }
+
+    /// Writes a plain-language settings guide alongside `settings.json` and returns its path.
+    pub fn write_guide() -> std::io::Result<PathBuf> {
+        let guide = Self::guide_path().ok_or_else(|| std::io::Error::other("settings path unavailable"))?;
+        Self::write_guide_to(&guide)?;
+        Ok(guide)
+    }
+
+    pub fn write_guide_to(path: &Path) -> std::io::Result<()> {
+        write_replacing(path, SETTINGS_GUIDE.as_bytes())
     }
 
     fn load_from(path: &Path) -> Self {
@@ -376,9 +461,10 @@ impl Config {
         self
     }
 
-    /// Tolerates UTF-8 BOMs and discards only unreadable individual fields.
+    /// Tolerates UTF-8 BOMs, `//` line comments, and discards only unreadable individual fields.
     fn parse(json: &str) -> Option<Self> {
-        let serde_json::Value::Object(fields) = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()? else { return None };
+        let clean = strip_line_comments(json.trim_start_matches('\u{feff}'));
+        let serde_json::Value::Object(fields) = serde_json::from_str(&clean).ok()? else { return None };
         let reads = |key: &String, value: &serde_json::Value| {
             let alone = serde_json::Map::from_iter([(key.clone(), value.clone())]);
             serde_json::from_value::<Self>(serde_json::Value::Object(alone)).is_ok()
@@ -418,6 +504,11 @@ impl Config {
             || self.cursor != other.cursor
             || self.cfr != other.cfr
             || self.game_priority != other.game_priority
+            || self.intel_fast_encode != other.intel_fast_encode
+            || self.game_capture != other.game_capture
+            || self.game_capture_small_windows != other.game_capture_small_windows
+            || self.game_capture_apps != other.game_capture_apps
+            || self.opengl_capture_mode != other.opengl_capture_mode
             || self.system_audio != other.system_audio
             || self.system_volume != other.system_volume
             || self.system_device != other.system_device
@@ -429,6 +520,292 @@ impl Config {
             || self.region != other.region
     }
 }
+
+fn strip_line_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+const SETTINGS_GUIDE: &str = r#"====================================================================
+SLIMFRAMES SETTINGS GUIDE
+====================================================================
+
+HOW TO EDIT SETTINGS
+--------------------
+1. Right-click the SlimFrames tray icon and choose Open Settings (settings.json).
+2. Edit the values you want and save the file.
+3. Click Reload Settings in the tray menu so your changes take effect right away.
+
+Notes
+- You can write // notes in settings.json on their own line or after a value.
+- Changing options from the tray menu rewrites settings.json cleanly and removes custom // comments.
+- Portable mode activates automatically when you place settings.json next to slimframes.exe.
+
+
+READY-TO-USE EXAMPLES
+---------------------
+Example A - Best FPS for Minecraft Java (already the default)
+{
+  "game_capture": "safe_list",
+  "game_capture_apps": ["javaw.exe"],
+  "opengl_capture_mode": "auto",
+  "intel_fast_encode": true,
+  "game_priority": true
+}
+
+Example B - Record only one app window (hides Discord or browser even on Alt+Tab)
+{
+  "source": {"type": "window", "title_contains": "Minecraft"}
+}
+
+Example C - Smaller replay and recording files
+{
+  "codec": "HEVC",
+  "quality": {"cqp": 26}
+}
+
+
+====================================================================
+1. REPLAY BUFFER AND OUTPUT FOLDER
+====================================================================
+
+"auto_replay"
+  What it does       Starts the instant replay buffer as soon as SlimFrames opens.
+  Options            true or false
+  Default            true
+
+"replay_seconds"
+  What it does       How many recent seconds stay ready in memory when you save a clip.
+  Impact             Higher values use more system RAM.
+  Options            Any number from 5 to 600
+  Default            30
+
+"output_dir"
+  What it does       Folder where recordings and saved replay clips are placed.
+  Options            Any full Windows folder path with doubled backslashes (or forward slashes).
+  Default            Your Windows Videos folder
+
+
+====================================================================
+2. VIDEO QUALITY, SPEED, AND FILE SIZE
+====================================================================
+
+"fps"
+  What it does       Maximum frames per second recorded into the MP4 file.
+  Impact             60 looks smooth for games. Higher FPS uses more GPU work and disk space.
+  Options            Any number from 1 to 240
+  Default            60
+
+"resolution"
+  What it does       Maximum video height. SlimFrames shrinks larger screens down, never blurs small windows upward.
+  Impact             P720 saves GPU power and disk space. P1080 looks sharper.
+  Options            "Native", "P1440", "P1080", "P720"
+  Default            "P1080"
+
+"codec"
+  What it does       Video compression format used to save MP4 files.
+  Options
+    "H264"           Plays everywhere (Discord, browsers, phones) and recovers unfinished recordings if power is lost.
+    "HEVC"           Roughly 30% smaller files at matching clarity. Needs a hardware GPU encoder. Some browsers cannot preview it directly.
+    "AV1"            Smallest files and lowest replay RAM. Works only on newer GPUs (RTX 40+, RX 7000+, Intel Arc / Core Ultra).
+  Default            "H264"
+
+"quality"
+  What it does       Controls sharpness vs file size.
+  Options
+    "Low"            Smaller files, softer fine text.
+    "Medium"         Balanced everyday bitrate (~12 Mbps at 1080p60 H.264).
+    "High"           Sharper detail and larger files (~30 Mbps at 1080p60 H.264).
+    {"bitrate_kbps": 15000}   Targets a specific megabit speed (1000 = 1 Mbps, range 500 to 100000).
+    {"cqp": 23}               Constant clarity mode from 14 to 40. Lower number = sharper picture and larger files (18 near lossless, 23 balanced, 28 compact).
+  Default            "Medium"
+
+"keyframe_interval"
+  What it does       Seconds between full keyframe seek points in the video.
+  Impact             1 makes timeline scrubbing snappier in editors, 2 gives slightly better compression.
+  Options            1 or 2
+  Default            2
+
+"stretch_16_9"
+  What it does       Stretches narrower screens (such as 4 by 3 or portrait) to fill a 16 by 9 widescreen video instead of keeping narrow dimensions.
+  Options            true or false
+  Default            false
+
+"cursor"
+  What it does       Shows the mouse pointer in recorded video. Automatically hidden when games lock the camera pointer.
+  Options            true or false
+  Default            true
+
+"cfr"
+  What it does       Repeats identical frames when your game dips or pauses so video editors see strict steady frame spacing.
+  Impact             Keep false on weaker PCs so SlimFrames skips wasted work on duplicate frames. Turn true only if an editor drifts out of sync.
+  Options            true or false
+  Default            false
+
+
+====================================================================
+3. GAME CAPTURE AND FPS PROTECTION
+====================================================================
+
+"game_capture"
+  What it does       Lets SlimFrames read supported games directly inside their render loop so Windows desktop capture does not slow them down.
+  Options
+    "safe_list"      Fast capture turns on only for games listed in game_capture_apps (plus an explicitly chosen Window target), skipping protected anti-cheat processes.
+    "all_games"      Fast capture attaches automatically to any compatible foreground OpenGL or Direct3D 10/11/12 game (still skips known anti-cheat titles).
+    "off"            Never attaches to games. Uses Windows capture only.
+  Default            "safe_list"
+
+"game_capture_small_windows"
+  What it does       Controls what happens during Monitor capture when a hooked game shrinks to a small floating window (like pressing F11 in Minecraft).
+  Options
+    true             Stays in fast game mode and frames just the game cleanly with black bars to preserve its aspect ratio (best FPS).
+    false            Switches back to Windows screen capture so your taskbar and background windows stay visible around the small game window.
+  Default            true
+
+"game_capture_apps"
+  What it does       List of executable names allowed when game_capture is set to "safe_list".
+  Default            ["javaw.exe"]
+
+"opengl_capture_mode"
+  What it does       Chooses how hooked OpenGL games like Minecraft Java hand each frame to SlimFrames.
+  Options
+    "auto"           Uses fast GPU texture sharing ("fast_gpu") and falls back to "compatible" if unavailable. Best overall FPS and lowest GPU load at 1080p.
+    "fast_gpu"       Forces zero-copy GPU texture sharing. Best at 1080p and on NVIDIA or AMD GPUs.
+    "compatible"     Uses buffered system transfer. Can give smoother frame pacing on older Intel integrated graphics at 720p uncapped FPS, at the cost of extra memory bandwidth at 1080p.
+  Default            "auto"
+
+"intel_fast_encode"
+  What it does       Runs Intel QuickSync H.264 on Intel's dedicated fixed-function hardware block instead of 3D shader cores.
+  Impact             Huge game FPS win on Intel UHD / HD integrated graphics. Falls back automatically when unavailable.
+  Options            true or false
+  Default            true
+
+"game_priority"
+  What it does       Keeps SlimFrames at normal CPU and GPU scheduling priority so foreground games never get preempted mid-frame.
+  Impact             Leave true for smoother game FPS. Turn false only if recordings drop frames on a busy PC.
+  Options            true or false
+  Default            true
+
+
+====================================================================
+4. AUDIO
+====================================================================
+
+"system_audio"
+  What it does       Records desktop and game sound.
+  Options            true or false
+  Default            true
+
+"system_volume"
+  What it does       Loudness multiplier for desktop audio (0.0 to 2.0, where 1.0 is unchanged).
+  Default            1.0
+
+"system_device"
+  What it does       Specific Windows playback device ID to record, or null for the current default speakers.
+  Default            null
+
+"mic"
+  What it does       Records raw microphone input (no noise gate or suppression).
+  Options            true or false
+  Default            false
+
+"mic_volume"
+  What it does       Loudness multiplier for microphone audio (0.0 to 2.0).
+  Default            1.0
+
+"mic_device"
+  What it does       Specific Windows microphone device ID, or null for the current default mic.
+  Default            null
+
+"audio_tracks"
+  What it does       How speaker and microphone audio are arranged inside MP4 files.
+  Options
+    "mixed"                 Single combined track (best for Discord and normal players).
+    "separate"              One speaker track plus one mic track (for video editors).
+    "mixed_and_separate"    Track 1 mixed, Track 2 speakers, Track 3 mic (3 tracks total).
+  Default            "mixed"
+
+
+====================================================================
+5. WHAT TO RECORD (SOURCE AND CROP)
+====================================================================
+
+"source"
+  What it does       Chooses which screen or application window SlimFrames captures.
+  Options
+    {"type": "primary_monitor"}                     Your main display.
+    {"type": "monitor", "index": 1}                 A specific display (1 = first, 2 = second, etc.).
+    {"type": "window", "title_contains": "Text"}    One specific window matching part of its title (keeps other apps hidden on Alt+Tab).
+  Default            {"type": "primary_monitor"}
+
+"region"
+  What it does       Records only one rectangle inside the chosen source, or null for the whole source.
+  Options            null or {"x": 0, "y": 0, "width": 1280, "height": 720}
+  Default            null
+
+
+====================================================================
+6. HUD, NOTIFICATIONS, AND HOTKEYS
+====================================================================
+
+"flash_hud"
+  What it does       Shows a small status pill on screen when clips save or recording starts/stops (hidden from your recorded videos).
+  Options            true or false
+  Default            true
+
+"toast_notifications"
+  What it does       Sends Windows notification banners when clips or recordings finish saving.
+  Options            true or false
+  Default            false
+
+"hotkeys"
+  What it does       Global keyboard shortcuts. Set any action to null to disable that shortcut.
+  Fields
+    "save_replay"    Default "Alt+H"
+    "record"         Default "Ctrl+Alt+R"
+    "pause"          Default "Ctrl+Alt+P"
+    "replay"         Default null
+
+"last_recording"
+  What it does       Tracked automatically by SlimFrames to repair interrupted H.264 recordings after a crash. Leave untouched.
+  Default            null
+"#;
 
 fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -476,6 +853,11 @@ mod tests {
         assert_eq!(cfg.codec, VideoCodec::H264);
         assert_eq!(cfg.quality, Quality::Medium);
         assert!(!cfg.cfr);
+        assert!(cfg.intel_fast_encode);
+        assert_eq!(cfg.game_capture, GameCaptureMode::SafeList);
+        assert!(cfg.game_capture_small_windows);
+        assert_eq!(cfg.game_capture_apps, vec!["javaw.exe"]);
+        assert_eq!(cfg.opengl_capture_mode, OpenGlCaptureMode::Auto);
         assert!(cfg.system_audio);
         assert!(!cfg.mic);
         assert_eq!(cfg.audio_tracks, AudioTracks::Mixed);
@@ -617,5 +999,48 @@ mod tests {
         b = a.clone();
         b.quality = Quality::Cqp(20);
         assert!(a.session_changed(&b));
+        b = a.clone();
+        b.intel_fast_encode = false;
+        assert!(a.session_changed(&b));
+        let aliased = Config::parse(r#"{"qsv_low_power": false}"#).unwrap();
+        assert!(!aliased.intel_fast_encode);
+        let bool_hook_off = Config::parse(r#"{"game_capture": false, "gl_capture_backend": "pbo", "hook_small_windows": false}"#).unwrap();
+        assert_eq!(bool_hook_off.game_capture, GameCaptureMode::Off);
+        assert_eq!(bool_hook_off.opengl_capture_mode, OpenGlCaptureMode::Compatible);
+        assert!(!bool_hook_off.game_capture_small_windows);
+    }
+
+    #[test]
+    fn line_comments_are_stripped_without_corrupting_quoted_paths_or_urls() {
+        let json = "\u{feff}{\n\
+            // full line comment\n\
+            \"fps\": 30, // trailing comment\n\
+            \"output_dir\": \"C://Recordings//Clip\", // keep double slashes in string\n\
+            \"system_device\": \"https://example.com//a\\\"//b\", // escaped quote check\n\
+            \"game_capture\": true\n\
+        }";
+        let cfg = Config::parse(json).expect("commented JSON parses");
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.output_dir, PathBuf::from("C://Recordings//Clip"));
+        assert_eq!(cfg.system_device.as_deref(), Some("https://example.com//a\"//b"));
+        assert_eq!(cfg.game_capture, GameCaptureMode::SafeList);
+    }
+
+    #[test]
+    fn generated_settings_guide_documents_all_fields_without_banned_punctuation() {
+        let dir = std::env::temp_dir().join(format!("slimframes-guide-{}", std::process::id()));
+        let guide = dir.join("settings-guide.txt");
+        Config::write_guide_to(&guide).expect("write guide");
+        let text = fs::read_to_string(&guide).expect("read guide");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let serialized = serde_json::to_value(Config::default()).unwrap();
+        for key in serialized.as_object().unwrap().keys() {
+            assert!(text.contains(&format!("\"{key}\"")), "guide missing field {key}");
+        }
+        assert!(text.contains("tray menu rewrites settings.json"));
+        assert!(!text.contains('—'));
+        assert!(!text.contains('–'));
+        assert!(!text.contains(';'));
     }
 }

@@ -323,13 +323,17 @@ fn run(
 
 /// Mouse pointer sampled outside GDI GPU interop since duplication omits the cursor.
 #[derive(Default)]
-struct Pointer {
+pub(crate) struct Pointer {
     /// The last pointer shape and its hot spot, which Windows only gives with two bitmaps to free.
     shape: Option<(HCURSOR, (i32, i32))>,
 }
 
 impl Pointer {
-    fn sample(&mut self, output: &Output, (width, height): (u32, u32)) -> Option<CursorSample> {
+    fn sample(&mut self, output: &Output, size: (u32, u32)) -> Option<CursorSample> {
+        self.sample_at(output.origin, size)
+    }
+
+    pub(crate) fn sample_at(&mut self, origin: (i32, i32), (width, height): (u32, u32)) -> Option<CursorSample> {
         let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         unsafe { GetCursorInfo(&mut info) }.ok()?;
         if info.flags.0 & CURSOR_SHOWING.0 == 0 || info.hCursor.is_invalid() {
@@ -353,7 +357,7 @@ impl Pointer {
                 hot
             }
         };
-        let (x, y) = (info.ptScreenPos.x - output.origin.0 - hot.0, info.ptScreenPos.y - output.origin.1 - hot.1);
+        let (x, y) = (info.ptScreenPos.x - origin.0 - hot.0, info.ptScreenPos.y - origin.1 - hot.1);
         // Skip pointers positioned off this monitor (cursors are capped at 256 px).
         if x >= width as i32 || y >= height as i32 || x + 256 <= 0 || y + 256 <= 0 {
             return None;
