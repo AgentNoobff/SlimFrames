@@ -4,7 +4,7 @@
 
 # SlimFrames
 
-A lightweight, headless Windows screen recorder and instant replay daemon in a ~1.3 MB standalone executable. Built in Rust as a minimal OBS and ShadowPlay alternative for low-end PCs, laptops, and integrated graphics (such as Intel UHD / QuickSync), SlimFrames runs silently in the system tray with no preview window, browser panels, or OpenGL UI loop.
+A lightweight Windows screen recorder and instant replay daemon in a ~2.1 MB standalone executable. Built in Rust as a minimal OBS and ShadowPlay alternative for low-end PCs, laptops, and integrated graphics (such as Intel UHD / QuickSync), SlimFrames runs in the system tray with no background preview window, browser panels, or OpenGL UI loop, opening a native Direct2D settings window only when requested.
 
 [![CI](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml/badge.svg)](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/AgentNoobff/SlimFrames)](https://github.com/AgentNoobff/SlimFrames/releases/latest)
@@ -23,7 +23,7 @@ Videos are saved to `%USERPROFILE%\Videos` by default.
 
 ## Tray Interface
 
-SlimFrames stays out of the way in the Windows notification area. The tray icon indicates the current state at a glance, and clicking it opens the menu with live recording timers and configured hotkeys.
+SlimFrames stays out of the way in the Windows notification area. The tray icon indicates the current state at a glance, and clicking it opens the menu with live recording timers, quick toggles for codec, quality, audio, and game capture, update checks, and access to the settings window.
 
 <div align="center">
 
@@ -34,9 +34,62 @@ SlimFrames stays out of the way in the Windows notification area. The tray icon 
 
 </div>
 
-| Replay Buffer Active | Recording Active |
-| :---: | :---: |
-| ![Replay buffer tray menu](assets/tray-menu-replay.png) | ![Recording tray menu](assets/tray-menu-recording.png) |
+<div align="center">
+
+<table>
+  <thead>
+    <tr>
+      <th align="center">Replay Buffer Active</th>
+      <th align="center">Recording Active</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center"><img src="assets/tray-menu-replay.png" alt="Replay buffer tray menu" /></td>
+      <td align="center"><img src="assets/tray-menu-recording.png" alt="Recording tray menu" /></td>
+    </tr>
+  </tbody>
+</table>
+
+</div>
+
+## Settings Window
+
+Clicking **Settings...** in the tray menu opens an on-demand native Direct2D settings window (`Ctrl+F` search, monitor and window source selection, interactive region crop overlay, hardware encoder and GPU routing controls, audio device pickers, game capture safe-list management, and live hotkey capture). Closing the window frees its UI resources while the tray daemon continues running.
+
+<div align="center">
+
+<table>
+  <thead>
+    <tr>
+      <th align="center">General</th>
+      <th align="center">Source</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center"><img src="assets/settings-general.png" width="420" alt="SlimFrames General settings" /></td>
+      <td align="center"><img src="assets/settings-source.png" width="420" alt="SlimFrames Source settings" /></td>
+    </tr>
+  </tbody>
+</table>
+
+<table>
+  <thead>
+    <tr>
+      <th align="center">Video</th>
+      <th align="center">Game Capture</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center"><img src="assets/settings-video.png" width="420" alt="SlimFrames Video settings" /></td>
+      <td align="center"><img src="assets/settings-game-capture.png" width="420" alt="SlimFrames Game Capture settings" /></td>
+    </tr>
+  </tbody>
+</table>
+
+</div>
 
 ## Comparison
 
@@ -51,18 +104,47 @@ Measured on Windows 11 with an Intel Core i3-8100 (4C/4T) and Intel UHD Graphics
 
 </div>
 
-| Metric (1080p60 QuickSync, 12 Mbps VBR) | SlimFrames | OBS Studio 32.1.1 |
-| --- | --- | --- |
-| Binary / install footprint | ~1.3 MB single `.exe` | Full studio install + browser runtime |
-| Idle CPU / RAM / GPU 3D | 0.00% / 19.6 MB / 0.0% | 2.51% / 152.4 MB / 8.2% |
-| Replay Buffer (30s full) CPU / RAM / GPU 3D | 3.30% / 255.5 MB / 21.3% | 6.46% / 207.6 MB / 44.3% |
-| Recording + Replay (60 fps) CPU / RAM / GPU 3D | 4.21% / 265.3 MB / 17.5% | 5.10% / 210.3 MB / 42.4% |
+<div align="center">
 
-With identical hardware settings, SlimFrames uses roughly half the CPU and half the 3D GPU overhead during replay buffering and eliminates idle background draw completely. Active replay RAM is slightly higher (~48 MB) because SlimFrames keeps a 24-surface D3D11 NV12 ring (~74 MB at 1080p) plus the full 30-second 12 Mbps packet ring in RAM. Starting a full MP4 recording on top of the active replay buffer reuses the same hardware encode session, adding roughly 0.9% CPU and 9.8 MB RAM.
+<table>
+  <thead>
+    <tr>
+      <th align="left">Metric (1080p60 QuickSync, 12 Mbps VBR)</th>
+      <th align="left">SlimFrames</th>
+      <th align="left">OBS Studio 32.1.1</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Binary / install footprint</td>
+      <td>~2.1 MB single <code>.exe</code></td>
+      <td>Full studio install + browser runtime</td>
+    </tr>
+    <tr>
+      <td>Idle CPU / RAM / GPU 3D</td>
+      <td>0.00% / 19.6 MB / 0.0%</td>
+      <td>2.51% / 152.4 MB / 8.2%</td>
+    </tr>
+    <tr>
+      <td>Replay Buffer (30s full) CPU / RAM / GPU 3D</td>
+      <td>3.30% / 221.6 MB / 21.3%</td>
+      <td>6.46% / 207.6 MB / 44.3%</td>
+    </tr>
+    <tr>
+      <td>Recording + Replay (60 fps) CPU / RAM / GPU 3D</td>
+      <td>4.21% / 228.3 MB / 17.5%</td>
+      <td>5.10% / 210.3 MB / 42.4%</td>
+    </tr>
+  </tbody>
+</table>
+
+</div>
+
+With identical hardware settings (measured on `v0.1.0`), SlimFrames uses roughly half the CPU and half the 3D GPU overhead during replay buffering and eliminates idle background draw completely. Active replay RAM is slightly higher (~14 MB) because SlimFrames keeps a pre-allocated D3D11 NV12 ring on shared iGPU memory plus the full 30-second 12 Mbps packet ring in RAM. Starting a full MP4 recording on top of the active replay buffer reuses the same hardware encode session, adding roughly 0.9% CPU and 6.7 MB RAM.
 
 ## Architecture
 
-Most desktop recorders run a full scene compositor and live preview canvas even when you only want background replay clips. SlimFrames keeps video frames in GPU memory from capture straight into Media Foundation H.264, sharing the resulting packets between the RAM replay ring and the file muxer.
+Most desktop recorders run a full scene compositor and live preview canvas even when you only want background replay clips. SlimFrames keeps video frames in GPU memory from capture straight into the hardware encoder (NVENC, AMF, QuickSync/oneVPL, or Media Foundation), sharing the resulting H.264, HEVC, or AV1 packets between the RAM replay ring and the file muxer.
 
 <div align="center">
 
@@ -75,13 +157,13 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 
 ## Features
 
-- **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, and global hotkeys
-- **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor`, draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through native NVIDIA NVENC, AMD AMF, Intel QuickSync or oneVPL VDEnc, or Media Foundation encoders (with automatic H.264 fallback)
-- **Instant replay and on-demand recording** keeps a rolling 30-second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
+- **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, global hotkeys, and an on-demand Direct2D settings window
+- **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor` (with a pipelined staging bridge on multi-GPU setups), draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through native NVIDIA NVENC, AMD AMF, Intel QuickSync or oneVPL VDEnc, or Media Foundation encoders (with automatic H.264 fallback)
+- **Instant replay and on-demand recording** keeps a rolling 5 to 600 second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
 - **Game-first priority mode** keeps normal CPU and WDDM GPU scheduling priority by default (`game_priority`) so recording does not starve foreground games
-- **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, separate MP4 audio tracks, and a built-in limiter
+- **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, per-device selection, separate MP4 audio tracks, and a built-in limiter
 - **Crash-safe H.264 recordings** writes fragmented MP4 during H.264 capture and converts to standard seekable MP4 on finish, automatically repairing unfinished files on next launch (HEVC and AV1 write standard MP4 directly)
-- **Capture-excluded feedback** shows a native GDI status pill marked `WDA_EXCLUDEFROMCAPTURE` so notifications never appear in your clips
+- **Capture-excluded feedback and updates** shows a native GDI status pill and update prompt marked `WDA_EXCLUDEFROMCAPTURE` so notifications never appear in your clips, with automatic GitHub release checks and self-updating (`auto_update`)
 - **Portable mode** activates automatically whenever a `settings.json` file exists next to `slimframes.exe`
 
 ## Default Hotkeys
@@ -94,7 +176,7 @@ All hotkeys can be changed or set to `null` in `settings.json` and reloaded live
 
 ## Configuration
 
-Right-click the tray icon and choose **Open Settings (settings.json)** to edit `%APPDATA%\slimframes\settings.json` (or `settings.json` next to `slimframes.exe` in portable mode), or choose **Open Settings Guide** to read the plain-language guide (`settings-guide.txt`) created in the same folder. Click **Reload Settings** after saving manual edits. You can keep `//` line notes inside `settings.json`, though changing options from the tray menu rewrites the file cleanly and clears custom comments.
+Right-click or left-click the tray icon and choose **Settings...** to configure SlimFrames in the native settings UI, or edit `%APPDATA%\slimframes\settings.json` directly (or `settings.json` next to `slimframes.exe` in portable mode). A plain-language reference (`settings-guide.txt`) is generated in the same folder. Click **Reload Settings** in the tray menu after saving manual edits. You can keep `//` line notes inside `settings.json`, though changing options from the GUI or tray menu rewrites the file cleanly and clears custom comments.
 
 | Option | Default | Description |
 | --- | --- | --- |
