@@ -4,6 +4,8 @@
 
 # SlimFrames
 
+[Website](https://slimframes.antardip.dev/) · [Download for Windows](https://github.com/AgentNoobff/SlimFrames/releases/latest/download/slimframes.exe) · [Quick start guide](https://slimframes.antardip.dev/guide.html)
+
 A lightweight Windows screen recorder and instant replay daemon in a ~2.1 MB standalone executable. Built in Rust as a minimal OBS and ShadowPlay alternative for low-end PCs, laptops, and integrated graphics (such as Intel UHD / QuickSync), SlimFrames runs in the system tray with no background preview window, browser panels, or OpenGL UI loop, opening a native Direct2D settings window only when requested.
 
 [![CI](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml/badge.svg)](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml)

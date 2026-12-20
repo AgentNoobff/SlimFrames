@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SlimFrames | Free Windows screen recorder with instant replay</title>
+  <meta name="description" content="Record your screen or save the last 30 seconds with Alt+H. SlimFrames is a free, open-source screen recorder for Windows 10 and 11. No installer required.">
+  <link rel="canonical" href="https://slimframes.antardip.dev/">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="author" content="Antardip Patra">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="SlimFrames">
+  <meta property="og:title" content="SlimFrames | Windows screen recorder with instant replay">
+  <meta property="og:description" content="Save the last 30 seconds as an MP4 with Alt+H. Free, open source and built in Rust for Windows 10 and 11.">
+  <meta property="og:url" content="https://slimframes.antardip.dev/">
+  <meta property="og:image" content="https://slimframes.antardip.dev/assets/preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="SlimFrames for Windows with a 30-second replay illustration">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://slimframes.antardip.dev/#app",
+        "name": "SlimFrames",
+        "url": "https://slimframes.antardip.dev/",
+        "description": "Open-source Windows screen recorder with instant replay, hardware encoding and MP4 output.",
+        "operatingSystem": "Windows 10, Windows 11 (x64)",
+        "applicationCategory": "MultimediaApplication",
+        "downloadUrl": "https://github.com/AgentNoobff/SlimFrames/releases/latest/download/slimframes.exe",
+        "license": "https://github.com/AgentNoobff/SlimFrames/blob/main/LICENSE",
+        "image": "https://slimframes.antardip.dev/assets/icon.png",
+        "isAccessibleForFree": true,
+        "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        "author": {"@type": "Person", "@id": "https://antardip.dev/#person", "name": "Antardip Patra", "url": "https://antardip.dev/"}
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "name": "SlimFrames",
+        "codeRepository": "https://github.com/AgentNoobff/SlimFrames",
+        "programmingLanguage": "Rust",
+        "targetProduct": {"@id": "https://slimframes.antardip.dev/#app"}
+      }
+    ]
+  }
+  </script>
+  <link rel="icon" href="assets/icon.png">
+  <meta name="theme-color" content="#f1eee6">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="replay.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="wrap topbar">
+      <a class="wordmark" href="https://antardip.dev/">antardip<span>.</span>dev</a>
+      <nav aria-label="Project">
+        <a href="guide.html">Quick start</a>
+        <a href="https://github.com/AgentNoobff/SlimFrames/releases">Releases</a>
+        <a href="https://github.com/AgentNoobff/SlimFrames/issues">Issues</a>
+        <a href="https://github.com/AgentNoobff/SlimFrames/blob/main/LICENSE">MIT License</a>
+      </nav>
+      <button class="theme" type="button" aria-label="Dark theme" aria-pressed="false" title="Switch theme" hidden>
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M19.2 15.5A8.2 8.2 0 0 1 8.5 4.8 8.4 8.4 0 1 0 19.2 15.5Z"/>
+        </svg>
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+  <main class="wrap" id="main">
+    <div class="intro">
+      <h1>SlimFrames</h1>
+      <p>A screen recorder that runs in your system tray. <span class="keys">Press <kbd>Alt</kbd><span class="plus">+</span><kbd>H</kbd></span> to save the last 30 seconds as an MP4.</p>
+      <div class="actions">
+        <a class="download" href="https://github.com/AgentNoobff/SlimFrames/releases/latest/download/slimframes.exe">
+          <svg viewBox="0 0 20 20" aria-hidden="true" fill="currentColor" stroke="none">
+            <path d="M1 1h8.4v8.4H1zm9.6 0H19v8.4h-8.4zM1 10.6h8.4V19H1zm9.6 0H19V19h-8.4z"/>
+          </svg>
+          Download for Windows
+        </a>
+        <a class="source" href="https://github.com/AgentNoobff/SlimFrames">
+          <img src="assets/github.svg" alt="" width="20" height="20">
+          <span><span class="view">Star on </span>GitHub</span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
+        </a>
+      </div>
+      <p class="install">Run slimframes.exe directly on 64-bit Windows 10 or 11.</p>
+    </div>
+    <div class="replay" role="group" aria-label="30-second animated replay example">
+      <div class="frame">
+        <canvas class="scene" width="480" height="250" aria-hidden="true"></canvas>
+        <div class="transport" hidden>
+          <button type="button" class="play" aria-label="Play replay example">
+            <svg viewBox="0 0 20 20" aria-hidden="true" fill="currentColor" stroke="none">
+              <path class="start" d="M4 2 18 10 4 18z"/>
+              <path class="pause" d="M4 2h4v16H4zM12 2h4v16h-4z"/>
+            </svg>
+          </button>
+          <input aria-label="Replay position in seconds" type="range" min="0" max="30" value="0" step="any">
+          <span class="clock" aria-hidden="true"><span id="time">00:00</span> / 00:30</span>
+        </div>
+      </div>
+    </div>
+  </main>
+  <noscript><style>.replay {display:none} main {grid-template-columns:1fr}</style></noscript>
+</body>
+</html>
