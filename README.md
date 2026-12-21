@@ -6,11 +6,11 @@
 
 [Website](https://slimframes.antardip.dev/) · [Download for Windows](https://github.com/AgentNoobff/SlimFrames/releases/latest/download/slimframes.exe) · [Quick start guide](https://slimframes.antardip.dev/guide.html)
 
-**The lightest screen recorder I could build for Windows.**
+**The lightest screen recorder for Windows.**
 
-I play on integrated graphics. I wanted to save a good play without keeping a live preview running in the background. SlimFrames runs in the tray as a single 2.1 MB executable. Press `Alt+H` to save the last 30 seconds. The settings window only opens when you need it.
+SlimFrames runs in the tray as a single 2.1 MB executable. Press `Alt+H` to save the last 30 seconds. The settings window only opens when you need it.
 
-In my [1080p60 replay test](#comparison), SlimFrames used 3.3% CPU compared with 6.46% for OBS Studio on the same Core i3.
+In the [1080p60 replay test](#comparison), SlimFrames used 3.3% CPU compared with 6.46% for OBS Studio on the same Core i3.
 
 [![CI](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml/badge.svg)](https://github.com/AgentNoobff/SlimFrames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/AgentNoobff/SlimFrames)](https://github.com/AgentNoobff/SlimFrames/releases/latest)
