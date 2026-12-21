@@ -107,8 +107,8 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
             }
         }
 
-        let _ = gl::try_install_hooks();
-        let _ = dxgi::try_install_hooks();
+        let gl_ready = gl::try_install_hooks();
+        let dxgi_ready = dxgi::try_install_hooks();
 
         if let Some(sess) = ipc::current_session()
             && sess.ctrl().host_alive.load(Ordering::Acquire) == 0
@@ -120,7 +120,11 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         if wake_ev.is_null() {
             std::thread::sleep(std::time::Duration::from_millis(250));
         } else {
-            let timeout = if gl_or_dxgi_pending() { 250 } else { INFINITE };
+            let timeout = match (gl_ready, dxgi_ready, dxgi::d3d12_hooked()) {
+                (true, true, true) => INFINITE,
+                (false, false, _) => 250,
+                _ => 2_000,
+            };
             let _ = unsafe { WaitForSingleObject(wake_ev, timeout) };
         }
     }
@@ -135,13 +139,6 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         }
         0
     }
-}
-
-fn gl_or_dxgi_pending() -> bool {
-    let dxgi_ready = dxgi::try_install_hooks();
-    let gl_ready = gl::try_install_hooks();
-    let d3d12_ready = dxgi::d3d12_hooked();
-    !(dxgi_ready && gl_ready && d3d12_ready)
 }
 
 #[cfg(test)]
@@ -366,7 +363,8 @@ mod tests {
                     ipc::set_session(Some(Arc::new(ipc::ControlSession::open(pid, nonce_gl1).unwrap())));
 
                     let mut got_interop = None;
-                    for _ in 0..8 {
+                    // Driver context creation is asynchronous and may be cold on CI.
+                    for _ in 0..80 {
                         glClearColor(0.0, 1.0, 0.0, 1.0);
                         glClear(GL_COLOR_BUFFER_BIT);
                         glFinish();
@@ -377,6 +375,7 @@ mod tests {
                             break;
                         }
                     }
+                    eprintln!("GL transfer API {} (1 = shared GPU, 2 = buffered)", c1.api_used.load(Ordering::Acquire));
                     if c1.api_used.load(Ordering::Acquire) == HookApi::OpenGlInterop as u32 {
                         assert_eq!(c1.kind.load(Ordering::Acquire), FrameKind::DxgiSharedHandle as u32);
                         assert_eq!(c1.flip_y.load(Ordering::Acquire), 0);
@@ -397,7 +396,7 @@ mod tests {
                     ipc::set_session(Some(Arc::new(ipc::ControlSession::open(pid, nonce_gl2).unwrap())));
 
                     let mut got_pbo = None;
-                    for _ in 0..8 {
+                    for _ in 0..40 {
                         // Draw blue on bottom half (y < h/2) and red on top half (y >= h/2) with scissor active.
                         glDisable(GL_SCISSOR_TEST);
                         glClearColor(0.0, 0.0, 1.0, 1.0);

@@ -1,5 +1,7 @@
 //! OpenGL swapchain hooks supporting both WGL_NV_DX_interop2 zero-copy and Triple-PBO readback.
 
+mod transfer;
+
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
 use std::ptr;
@@ -74,6 +76,12 @@ thread_local! {
 }
 
 struct GlProcs {
+    gen_buffers: unsafe extern "system" fn(i32, *mut u32),
+    delete_buffers: unsafe extern "system" fn(i32, *const u32),
+    bind_buffer: unsafe extern "system" fn(u32, u32),
+    storage: unsafe extern "system" fn(u32, u32, i32, i32),
+    attach_buffer: unsafe extern "system" fn(u32, u32, u32, u32),
+    wait_sync: unsafe extern "system" fn(*mut c_void, u32, u64),
     gl_get_integerv: unsafe extern "system" fn(u32, *mut i32),
     gl_get_booleanv: unsafe extern "system" fn(u32, *mut u8),
     gl_is_enabled: unsafe extern "system" fn(u32) -> u8,
@@ -147,6 +155,12 @@ impl GlProcs {
             }};
         }
         Some(Self {
+            gen_buffers: req!(c"glGenRenderbuffers"),
+            delete_buffers: req!(c"glDeleteRenderbuffers"),
+            bind_buffer: req!(c"glBindRenderbuffer"),
+            storage: req!(c"glRenderbufferStorage"),
+            attach_buffer: req!(c"glFramebufferRenderbuffer"),
+            wait_sync: req!(c"glWaitSync"),
             gl_get_integerv: req!(c"glGetIntegerv"),
             gl_get_booleanv: req!(c"glGetBooleanv"),
             gl_is_enabled: req!(c"glIsEnabled"),
@@ -446,10 +460,7 @@ impl InteropRing {
         }
     }
 
-    fn capture(&mut self, procs: &GlProcs, session: &ControlSession, read_buf: u32, now_ns: u64, issue_new: bool) -> bool {
-        if !issue_new {
-            return false;
-        }
+    fn capture(&mut self, procs: &GlProcs, session: &ControlSession, source_fbo: u32, now_ns: u64) -> bool {
         let Some(slot_idx) = session.ctrl().try_acquire_write(self.cursor) else {
             return false;
         };
@@ -464,8 +475,8 @@ impl InteropRing {
                 false
             } else {
                 unsafe {
-                    (procs.gl_bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
-                    (procs.gl_read_buffer)(read_buf);
+                    (procs.gl_bind_framebuffer)(GL_READ_FRAMEBUFFER, source_fbo);
+                    (procs.gl_read_buffer)(GL_COLOR_ATTACHMENT0);
                     (procs.gl_bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.slots[slot_idx].fbo);
                     (procs.gl_draw_buffer)(GL_COLOR_ATTACHMENT0);
                     (procs.gl_blit_framebuffer)(
@@ -481,8 +492,7 @@ impl InteropRing {
                         GL_NEAREST,
                     );
                 }
-                unsafe { unlock(self.gl_device, 1, &mut obj) };
-                true
+                unsafe { unlock(self.gl_device, 1, &mut obj) != 0 }
             }
         };
         if !ok {
@@ -505,6 +515,13 @@ impl InteropRing {
     }
 }
 
+fn transfer_size(session: &ControlSession, source: (u32, u32), samples: i32) -> (u32, u32) {
+    let h = session.ctrl().transfer_height.load(std::sync::atomic::Ordering::Acquire);
+    // A multisample resolve cannot also change dimensions.
+    if samples != 0 || h < 2 || h >= source.1 { return source; }
+    (((source.0 as u64 * h as u64 / source.1 as u64) as u32 & !1).max(2), h)
+}
+
 const PBO_COUNT: usize = 3;
 
 struct PboRing {
@@ -521,15 +538,24 @@ struct PboRing {
     width: u32,
     height: u32,
     byte_len: usize,
+    source: (u32, u32),
+    resolve: bool,
 }
 
 unsafe impl Send for PboRing {}
 
 impl PboRing {
     fn new(procs: &GlProcs, session: &ControlSession, generation: u32, width: u32, height: u32) -> Option<Self> {
+        let _guard = unsafe { GlStateGuard::enter(procs, true) };
+        let mut samples = 0;
+        unsafe {
+            (procs.gl_bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            (procs.gl_get_integerv)(GL_SAMPLES, &mut samples);
+        }
+        let source = (width, height);
+        let (width, height) = transfer_size(session, source, samples);
         let byte_len = shm_slot_bytes(width, height)?;
         let shm = session.create_shm_ring(generation, width, height)?;
-        let _guard = unsafe { GlStateGuard::enter(procs, true) };
         let mut pbos = [0u32; PBO_COUNT];
         unsafe {
             (procs.gl_gen_buffers)(PBO_COUNT as i32, pbos.as_mut_ptr());
@@ -552,40 +578,45 @@ impl PboRing {
             width,
             height,
             byte_len,
+            source,
+            resolve: samples > 0 || source != (width, height),
         })
     }
 
     fn drain_ready(&mut self, procs: &GlProcs, session: &ControlSession) {
-        let _guard = unsafe { GlStateGuard::enter(procs, true) };
+        // Polling a fence alone needs no GL state changes. Drain all finished
+        // fences, but map/copy only the latest completed picture.
+        let mut ready = None;
         for _ in 0..PBO_COUNT {
             let idx = self.oldest;
-            if !self.pending[idx] {
-                break;
-            }
+            if !self.pending[idx] { break; }
             let fence = self.fences[idx];
             let status = unsafe { (procs.gl_client_wait_sync)(fence, 0, 0) };
-            if status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED {
-                break;
-            }
+            if status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED { break; }
             unsafe { (procs.gl_delete_sync)(fence) };
             self.fences[idx] = ptr::null_mut();
             self.pending[idx] = false;
             self.oldest = (idx + 1) % PBO_COUNT;
-
-            if let Some(slot) = session.ctrl().try_acquire_write(self.shm_cursor) {
-                self.shm_cursor = (slot + 1) % RING_SLOTS;
-                unsafe {
-                    (procs.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbos[idx]);
-                    let ptr = (procs.gl_map_buffer_range)(GL_PIXEL_PACK_BUFFER, 0, self.byte_len as isize, GL_MAP_READ_BIT);
-                    if !ptr.is_null() {
-                        ptr::copy_nonoverlapping(ptr.cast::<u8>(), self.shm.slot_slice_mut(slot).as_mut_ptr(), self.byte_len);
-                        let _ = (procs.gl_unmap_buffer)(GL_PIXEL_PACK_BUFFER);
-                        session.ctrl().publish_written(slot, self.pts[idx]);
-                        session.signal_frame();
-                    } else {
-                        session.ctrl().cancel_write(slot);
-                    }
-                }
+            ready = Some(idx);
+        }
+        let Some(idx) = ready else { return };
+        let Some(slot) = session.ctrl().try_acquire_write(self.shm_cursor) else { return };
+        self.shm_cursor = (slot + 1) % RING_SLOTS;
+        unsafe {
+            let mut previous = 0;
+            (procs.gl_get_integerv)(GL_PIXEL_PACK_BUFFER_BINDING, &mut previous);
+            (procs.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbos[idx]);
+            let ptr = (procs.gl_map_buffer_range)(GL_PIXEL_PACK_BUFFER, 0, self.byte_len as isize, GL_MAP_READ_BIT);
+            let ok = !ptr.is_null() && {
+                ptr::copy_nonoverlapping(ptr.cast::<u8>(), self.shm.slot_slice_mut(slot).as_mut_ptr(), self.byte_len);
+                (procs.gl_unmap_buffer)(GL_PIXEL_PACK_BUFFER) != 0
+            };
+            (procs.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, previous as u32);
+            if ok {
+                session.ctrl().publish_written(slot, self.pts[idx]);
+                session.signal_frame();
+            } else {
+                session.ctrl().cancel_write(slot);
             }
         }
     }
@@ -611,12 +642,7 @@ impl PboRing {
         }
         let idx = self.next_issue;
         let _guard = unsafe { GlStateGuard::enter(procs, true) };
-        let mut samples = 0i32;
-        unsafe {
-            (procs.gl_bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
-            (procs.gl_get_integerv)(GL_SAMPLES, &mut samples);
-        }
-        if samples > 0 {
+        if self.resolve {
             self.ensure_resolve(procs);
             unsafe {
                 (procs.gl_bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
@@ -626,8 +652,8 @@ impl PboRing {
                 (procs.gl_blit_framebuffer)(
                     0,
                     0,
-                    self.width as i32,
-                    self.height as i32,
+                    self.source.0 as i32,
+                    self.source.1 as i32,
                     0,
                     0,
                     self.width as i32,
@@ -681,17 +707,8 @@ impl PboRing {
 }
 
 enum GlRing {
-    Interop(InteropRing),
+    Interop(transfer::Transfer),
     Pbo(PboRing),
-}
-
-impl GlRing {
-    fn destroy(self, procs: &GlProcs, gl_current: bool) {
-        match self {
-            Self::Interop(r) => r.destroy(procs, gl_current),
-            Self::Pbo(r) => r.destroy(procs, gl_current),
-        }
-    }
 }
 
 struct GlHookState {
@@ -703,66 +720,45 @@ struct GlHookState {
     debouncer: ResizeDebouncer,
     gate: FrameGate,
     ring: Option<GlRing>,
+    retiring: Option<std::thread::JoinHandle<()>>,
+    interop_failed: bool,
+    retry_ns: u64,
+    read_buf: u32,
 }
 
 unsafe impl Send for GlHookState {}
 
 impl GlHookState {
     fn destroy_ring(&mut self, gl_current: bool) {
-        if let Some(ring) = self.ring.take() {
-            ring.destroy(&self.procs, gl_current);
-        }
-    }
-
-    fn build_ring(&mut self, session: &ControlSession, w: u32, h: u32, pref: GlBackend) -> bool {
-        self.destroy_ring(true);
-        let generation = session.next_generation();
-        match pref {
-            GlBackend::Interop => {
-                let Some(r) = InteropRing::new(&self.procs, w, h) else { return false };
-                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
-                self.ring = Some(GlRing::Interop(r));
-                true
-            }
-            GlBackend::Pbo => {
-                let Some(r) = PboRing::new(&self.procs, session, generation, w, h) else { return false };
-                session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, (0, 0), &[0; RING_SLOTS]);
-                self.ring = Some(GlRing::Pbo(r));
-                true
-            }
-            GlBackend::Auto => {
-                if let Some(r) = InteropRing::new(&self.procs, w, h) {
-                    session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
-                    self.ring = Some(GlRing::Interop(r));
-                    true
-                } else if let Some(r) = PboRing::new(&self.procs, session, generation, w, h) {
-                    session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, w, h, DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, (0, 0), &[0; RING_SLOTS]);
-                    self.ring = Some(GlRing::Pbo(r));
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn republish_for_reconnect(&mut self, session: &ControlSession, w: u32, h: u32, pref: GlBackend) -> bool {
-        self.session_nonce = session.nonce;
-        self.backend_pref = pref;
-        self.gate = FrameGate::new();
         match self.ring.take() {
-            Some(GlRing::Interop(r)) if r.width == w && r.height == h && matches!(pref, GlBackend::Auto | GlBackend::Interop) => {
-                let generation = session.next_generation();
-                session.publish_topology(generation, FrameKind::DxgiSharedHandle, HookApi::OpenGlInterop, w, h, r.dxgi_format, false, r.adapter_luid, &r.handles);
-                self.ring = Some(GlRing::Interop(r));
-                true
-            }
-            Some(ring) => {
-                ring.destroy(&self.procs, true);
-                self.build_ring(session, w, h, pref)
-            }
-            None => self.build_ring(session, w, h, pref),
+            Some(GlRing::Interop(r)) => self.retiring = Some(r.retire(&self.procs, gl_current)),
+            Some(GlRing::Pbo(r)) => r.destroy(&self.procs, gl_current),
+            None => {}
         }
+    }
+
+    fn build_ring(&mut self, session: &std::sync::Arc<ControlSession>, w: u32, h: u32, pref: GlBackend) -> bool {
+        self.destroy_ring(true);
+        // Never join a running worker from a present callback. A new topology
+        // cannot be published until the old context has stopped writing.
+        if self.retiring.as_ref().is_some_and(|t| !t.is_finished()) { return false; }
+        self.retiring = None;
+        if pref != GlBackend::Pbo && !self.interop_failed {
+            if let Some(worker) = transfer::Transfer::new(&self.procs, session.clone(), (w, h)) {
+                self.ring = Some(GlRing::Interop(worker));
+                return true;
+            }
+            self.interop_failed = true;
+        }
+        let generation = session.next_generation();
+        let Some(pbo) = PboRing::new(&self.procs, session, generation, w, h) else {
+            self.retry_ns = qpc_now_ns() + 1_000_000_000;
+            return false;
+        };
+        session.publish_topology(generation, FrameKind::ShmemBgra, HookApi::OpenGlPbo, pbo.width, pbo.height,
+            DXGI_FORMAT_B8G8R8A8_UNORM as u32, true, (0, 0), &[0; RING_SLOTS]);
+        self.ring = Some(GlRing::Pbo(pbo));
+        true
     }
 }
 
@@ -797,12 +793,14 @@ fn on_swap(hdc: HDC) {
     let interval_ns = session.interval_ns();
     let pref = session.gl_backend();
 
-    let mut guard = STATE.lock().unwrap();
+    let Ok(mut guard) = STATE.try_lock() else { return };
     if let Some(st) = guard.as_mut()
         && st.captured_hglrc != hglrc as usize
     {
         st.destroy_ring(false);
         st.captured_hglrc = 0;
+        st.read_buf = 0;
+        st.interop_failed = false;
         st.debouncer.reset();
     }
     if guard.is_none() {
@@ -816,6 +814,10 @@ fn on_swap(hdc: HDC) {
             debouncer: ResizeDebouncer::new(),
             gate: FrameGate::new(),
             ring: None,
+            retiring: None,
+            interop_failed: false,
+            retry_ns: 0,
+            read_buf: 0,
         });
     }
     let st = guard.as_mut().unwrap();
@@ -824,42 +826,37 @@ fn on_swap(hdc: HDC) {
     }
     st.last_hdc = hdc as usize;
 
-    let size_action = st.debouncer.check((w, h), now_ns);
-    match size_action {
+    if st.session_nonce != session.nonce || st.backend_pref != pref {
+        st.destroy_ring(true);
+        st.interop_failed = false;
+        st.session_nonce = session.nonce;
+        st.backend_pref = pref;
+        st.retry_ns = 0;
+    }
+    if now_ns < st.retry_ns { return; }
+    if matches!(&st.ring, Some(GlRing::Interop(r)) if r.failed()) {
+        st.interop_failed = true;
+        st.destroy_ring(true);
+    }
+    match st.debouncer.check((w, h), now_ns) {
         SizeAction::Skip => return,
-        SizeAction::Rebuild(rw, rh) => {
-            if !st.build_ring(&session, rw, rh, pref) {
-                return;
-            }
-            st.session_nonce = session.nonce;
-            st.backend_pref = pref;
-            st.debouncer.commit((rw, rh));
+        SizeAction::Ready if st.ring.is_some() => {}
+        _ => {
+            if !st.build_ring(&session, w, h, pref) { return; }
+            st.debouncer.commit((w, h));
             st.gate = FrameGate::new();
         }
-        SizeAction::Ready => {
-            if st.ring.is_none() || st.backend_pref != pref {
-                if !st.build_ring(&session, w, h, pref) {
-                    return;
-                }
-                st.session_nonce = session.nonce;
-                st.backend_pref = pref;
-                st.gate = FrameGate::new();
-            } else if st.session_nonce != session.nonce {
-                if !st.republish_for_reconnect(&session, w, h, pref) {
-                    return;
-                }
-            }
-        }
     }
-
     let wait_next = st.gate.should_wait_next(now_ns, interval_ns);
-    let mut dbl = 0u8;
-    unsafe { (st.procs.gl_get_booleanv)(GL_DOUBLEBUFFER, &mut dbl) };
-    let read_buf = if dbl != 0 { GL_BACK } else { GL_FRONT };
-
+    if wait_next && matches!(st.ring, Some(GlRing::Interop(_))) { return; }
+    if st.read_buf == 0 {
+        let mut dbl = 0;
+        unsafe { (st.procs.gl_get_booleanv)(GL_DOUBLEBUFFER, &mut dbl) };
+        st.read_buf = if dbl != 0 { GL_BACK } else { GL_FRONT };
+    }
     let captured = match st.ring.as_mut() {
-        Some(GlRing::Interop(r)) => r.capture(&st.procs, &session, read_buf, now_ns, !wait_next),
-        Some(GlRing::Pbo(r)) => r.capture(&st.procs, &session, read_buf, now_ns, !wait_next),
+        Some(GlRing::Interop(r)) => r.capture(&st.procs, st.read_buf, now_ns),
+        Some(GlRing::Pbo(r)) => r.capture(&st.procs, &session, st.read_buf, now_ns, !wait_next),
         None => false,
     };
     if captured {
@@ -930,6 +927,8 @@ unsafe extern "system" fn detour_wgl_delete_context(hglrc: HGLRC) -> BOOL {
                 }
             }
             st.captured_hglrc = 0;
+            st.read_buf = 0;
+            st.interop_failed = false;
             st.debouncer.reset();
         }
     }

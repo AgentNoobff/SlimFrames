@@ -37,7 +37,7 @@ use crate::config::{EncoderBackend, GpuPreference, VideoCodec};
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Callback receiving the D3D11 device, immediate context, frame texture, and optional cursor.
-pub type OnFrame = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, Option<CursorSample>) -> Result<(), BoxError> + Send>;
+pub type OnFrame = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, Option<CursorSample>) -> Result<u32, BoxError> + Send>;
 
 /// A running duplication of one monitor, on its own thread.
 pub struct Duplication {
@@ -392,6 +392,15 @@ fn run(
     let mut invalid_calls = 0;
     let mut timeouts = 0u32;
     let mut cursor_drawn = false;
+    // Retain ownership during pacing so Windows can coalesce desktop updates.
+    // The guard also releases on errors, stop and source changes.
+    struct OwnedFrame(IDXGIOutputDuplication);
+    impl Drop for OwnedFrame {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.ReleaseFrame() };
+        }
+    }
+    let mut owned: Option<OwnedFrame> = None;
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         if sleep_until > now {
@@ -419,8 +428,10 @@ fn run(
         let mut resource = None;
         // Acquire without blocking so the frame producer and encoder on the same device do not stall
         // waiting on the DXGI lock across hundreds of milliseconds.
+        drop(owned.take());
         match unsafe { dup.AcquireNextFrame(0, &mut info, &mut resource) } {
             Ok(()) => {
+                owned = Some(OwnedFrame(dup.clone()));
                 timeouts = 0;
             }
             // Retry briefly on a narrow miss before backing off to `interval` when idle.
@@ -448,14 +459,14 @@ fn run(
         invalid_calls = 0;
         // Re-check after acquiring in case the window stopped filling the monitor.
         if !keep() {
-            let _ = unsafe { dup.ReleaseFrame() };
             return Ok(());
         }
         // Skip pointer-only updates when the cursor is hidden (such as SetCursorPos recentering).
         if info.LastPresentTime == 0 {
             let ptr_visible = info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool();
             if !(cursor && have_image && (ptr_visible || cursor_drawn)) {
-                let _ = unsafe { dup.ReleaseFrame() };
+                // Mouse recentering can otherwise cause an unpaced acquisition loop.
+                sleep_until = acquired + interval.min(Duration::from_millis(4));
                 continue;
             }
         }
@@ -474,12 +485,11 @@ fn run(
             }),
             None => Err("no picture".into()),
         };
-        // Release unconditionally after `desktop` and `resource` have been dropped.
-        let _ = unsafe { dup.ReleaseFrame() };
-        frame_result.map_err(|e| e.to_string())?;
-        next += interval;
-        if next + interval <= acquired {
-            next = acquired + interval;
+        let step = interval * frame_result.map_err(|e| e.to_string())?.max(1);
+        next += step;
+        if next <= acquired {
+            // Never follow a missed deadline with a burst of stale frames.
+            next = acquired + step;
         }
         sleep_until = next;
     }
@@ -527,7 +537,7 @@ impl Pointer {
         if x >= width as i32 || y >= height as i32 || x + 256 <= 0 || y + 256 <= 0 {
             return None;
         }
-        Some(CursorSample { cursor: info.hCursor.0 as isize, x, y })
+        Some(CursorSample { cursor: info.hCursor.0 as isize, x, y, source_size: (width, height) })
     }
 }
 
@@ -553,7 +563,7 @@ mod tests {
                 unsafe { texture.GetDesc(&mut desc) };
                 *size.lock().unwrap() = (desc.Width, desc.Height);
                 frames.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                Ok(1)
             }
         });
         let ended = Arc::new(AtomicBool::new(false));

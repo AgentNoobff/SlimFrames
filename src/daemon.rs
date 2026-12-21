@@ -395,11 +395,21 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
     }
     daemon.sync_tray_and_timer();
 
+    let mut perf = std::env::var_os("SLIMFRAMES_PERF_LOG")
+        .and_then(|path| std::fs::OpenOptions::new().append(true).create(true).open(path).ok());
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let update_tick = msg.message == WM_TIMER && msg.wParam.0 == TIMER_UPDATE_ID;
         if msg.message == WM_APP_WAKE || (msg.message == WM_TIMER && msg.wParam.0 == TIMER_ACTIVE_ID) || update_tick {
             daemon.process_events(update_tick);
+            if msg.message == WM_TIMER && msg.wParam.0 == TIMER_ACTIVE_ID
+                && let Some(log) = perf.as_mut()
+                && let RecState::Active { session, .. } = &daemon.rec
+                && let Some(sample) = session.shared.performance_sample()
+            {
+                use std::io::Write;
+                let _ = writeln!(log, "{sample}");
+            }
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -719,7 +729,11 @@ impl Daemon {
             match (recording, paused, replay) {
                 (true, true, _) => format!("Paused · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
                 (true, false, _) => format!("Recording · {:02}:{:02} ({res}{fps} {codec})", rec_secs / 60, rec_secs % 60),
-                (false, _, true) => format!("Replay Buffer · {}s ({res}{fps} {codec})", self.config.replay_seconds),
+                (false, _, true) => {
+                    let backend = session.shared.encoder.read().unwrap().as_ref()
+                        .map(|enc| enc.active_backend().label()).unwrap_or("Auto");
+                    format!("Replay Buffer · {}s ({res}{fps} {codec}) · {} / {backend}", self.config.replay_seconds, session.shared.route())
+                }
                 _ => "Starting...".into(),
             }
         } else if matches!(self.rec, RecState::Saving(_)) {
@@ -867,7 +881,7 @@ impl Daemon {
         let mixer = (!audio_tracks.is_empty()).then(|| {
             let shared = session.shared.clone();
             Mixer::start(shared_inputs, audio_tracks, shared.encoder_ready.clone(), shared.clock.clone(), move |track, pcm| {
-                if let Some(enc) = shared.encoder.lock().unwrap().as_ref() {
+                if let Some(enc) = shared.encoder.read().unwrap().as_ref() {
                     enc.push_audio(track, pcm);
                 }
             })

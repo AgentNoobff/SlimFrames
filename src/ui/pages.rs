@@ -995,7 +995,7 @@ fn draw_setting_item(
             h
         }
         SettingItem::GameCaptureMode => {
-            let desc = "Captures OpenGL and Direct3D games in-process to protect FPS, skipping anti-cheat titles.";
+            let desc = "Enables direct capture for eligible games. Auto can use desktop capture to reduce stutter.";
             let h = measure_setting_card_height(r, w, "Fast Game Capture", desc, 254.0);
             let card = rect(x, y, w, h);
             draw_card_frame(r, p, card, false, false);
@@ -1167,7 +1167,7 @@ fn draw_setting_item(
             h
         }
         SettingItem::OpenGlMode => {
-            let desc = "How hooked OpenGL games transfer frames. Auto picks fast GPU sharing when supported.";
+            let desc = "Auto uses desktop capture for Java on Intel HD, UHD or Iris in game-first monitor mode.";
             let h = measure_setting_card_height(r, w, "OpenGL Transfer Method", desc, 240.0);
             let card = rect(x, y, w, h);
             draw_card_frame(r, p, card, false, false);
@@ -1186,7 +1186,7 @@ fn draw_setting_item(
         SettingItem::GamePriority => draw_toggle_card(
             r, p, x, y, w,
             "Game Priority",
-            "Keeps normal CPU and GPU scheduling priority so foreground games stay smooth.",
+            "Lowers capture priority and skips replay frames under load to keep games smooth.",
             v.config.game_priority, unlocked, UiAction::ToggleGamePriority, v.hovered_id, v.toggle_anim, hits, next_id,
         ),
         SettingItem::Hotkeys => {

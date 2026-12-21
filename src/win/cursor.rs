@@ -34,6 +34,7 @@ const MAX_CURSOR_DIM: u32 = 256;
 /// Visible mouse pointer sample in source-frame coordinates (hotspot already subtracted).
 #[derive(Clone, Copy, Debug)]
 pub struct CursorSample {
+    pub source_size: (u32, u32),
     pub cursor: isize,
     pub x: i32,
     pub y: i32,

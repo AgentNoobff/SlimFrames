@@ -524,12 +524,19 @@ fn on_present(swapchain: *mut c_void, flags: u32) {
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
         return;
     }
+    // Avoid GetBuffer, device lookup and queue discovery on unselected presents.
+    let now_ns = qpc_now_ns();
+    let interval_ns = session.interval_ns();
+    {
+        let Ok(state) = STATE.try_lock() else { return };
+        if state.as_ref().is_some_and(|s| s.active_swapchain == swapchain as usize
+            && s.session_nonce == session.nonce && s.ring.is_some()
+            && s.gate.should_wait_next(now_ns, interval_ns)) { return; }
+    }
     let Some(backend) = identify_backend(swapchain) else { return };
     let (w, h) = backend.size();
 
-    let now_ns = qpc_now_ns();
-    let interval_ns = session.interval_ns();
-    let mut guard = STATE.lock().unwrap();
+    let Ok(mut guard) = STATE.try_lock() else { return };
     if let Some(st) = guard.as_mut()
         && st.active_swapchain != swapchain as usize
     {

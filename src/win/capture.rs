@@ -29,7 +29,7 @@ use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetF
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DispatchMessageW, GCLP_HICON, GCLP_HICONSM, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE,
     GetClassLongPtrW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowRect, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, KillTimer, MSG, MsgWaitForMultipleObjectsEx, MWMO_ALERTABLE, PM_REMOVE, PeekMessageW,
     PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     SetTimer, TranslateMessage, WM_GETICON, WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
@@ -360,12 +360,14 @@ fn cloaked(window: &Window) -> bool {
 
 /// State shared between the capture thread, the audio mixer, and the daemon.
 pub struct Shared {
+    route: std::sync::atomic::AtomicU8,
+    timing: Option<Timing>,
     pub frames: AtomicU64,
     /// Drives video and audio timestamps.
     pub clock: Arc<Clock>,
     /// Set once the encoder is pulling samples and the clock has started.
     pub encoder_ready: Arc<AtomicBool>,
-    pub encoder: Mutex<Option<Encoder>>,
+    pub encoder: std::sync::RwLock<Option<Encoder>>,
     /// Recording file and replay buffer outputs (may be toggled before the encoder exists).
     pub outputs: Arc<Mutex<Outputs>>,
     /// Capture size and encoded size, known once the encoder exists.
@@ -379,13 +381,58 @@ pub struct Shared {
     on_end: Option<WakeCallback>,
 }
 
+// Optional, aggregate-only telemetry. No file operations on a capture thread.
+#[derive(Default)]
+struct Timing {
+    conversion: [AtomicU64; 32],
+    arrival_age: [AtomicU64; 32],
+}
+
+impl Timing {
+    fn add(hist: &[AtomicU64; 32], duration: Duration) {
+        hist[(duration.as_micros() / 500).min(31) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn p95(hist: &[AtomicU64; 32]) -> f32 {
+        let bins = hist.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        let mut target = (bins.iter().sum::<u64>() * 95).div_ceil(100);
+        if target == 0 { return 0.0; }
+        for (i, count) in bins.into_iter().enumerate() {
+            if count >= target { return (i + 1) as f32 * 0.5; }
+            target -= count;
+        }
+        16.0
+    }
+}
+
 impl Shared {
+    pub fn route(&self) -> &'static str {
+        match self.route.load(Ordering::Relaxed) {
+            1 => "DXGI",
+            2 => "WGC",
+            3 => "Game",
+            _ => "Starting",
+        }
+    }
+
+    pub fn performance_sample(&self) -> Option<String> {
+        let timing = self.timing.as_ref()?;
+        let guard = self.encoder.read().ok()?;
+        let encoder = guard.as_ref()?;
+        let (encoded, lagged) = encoder.stats();
+        Some(format!("{} {} frames={} submitted={} lagged={} submit_p95_ms={} age_p95_ms={}",
+            self.route(), encoder.active_backend().label(), self.frames.load(Ordering::Relaxed),
+            encoded, lagged, Timing::p95(&timing.conversion), Timing::p95(&timing.arrival_age)))
+    }
+
     fn new(on_end: Option<WakeCallback>) -> Self {
         Self {
+            route: std::sync::atomic::AtomicU8::new(0),
+            timing: std::env::var_os("SLIMFRAMES_PERF_LOG").map(|_| Timing::default()),
             frames: AtomicU64::new(0),
             clock: Arc::new(Clock::new()),
             encoder_ready: Arc::new(AtomicBool::new(false)),
-            encoder: Mutex::new(None),
+            encoder: std::sync::RwLock::new(None),
             outputs: Arc::default(),
             sizes: Mutex::new(None),
             active_codec: Mutex::new(None),
@@ -406,8 +453,41 @@ struct Flags {
     is_window_capture: bool,
 }
 
+fn transfer_height(rec: &Option<RecordConfig>) -> u32 {
+    // Only downscale when a source crop does not depend on exact coordinates.
+    rec.as_ref().filter(|r| r.region.is_none()).and_then(|r| r.resolution.height_limit()).unwrap_or(0)
+}
+
+#[derive(Default)]
+struct FrameBudget {
+    misses: u32,
+    clean: u32,
+    reduced: bool,
+    next: Option<Instant>,
+}
+
+impl FrameBudget {
+    fn observe(&mut self, slow: bool, now: Instant, fps: u32) {
+        if slow {
+            self.clean = 0;
+            self.misses = self.misses.saturating_add(1).min(3);
+            if self.misses >= 3 { self.reduced = true; }
+        } else {
+            self.clean = self.clean.saturating_add(1);
+            self.misses = self.misses.saturating_sub(1);
+            if self.clean >= fps.max(1) { self.reduced = false; self.misses = 0; }
+        }
+        self.next = self.reduced.then(|| now + Duration::from_secs_f64(1.7 / fps.max(1) as f64));
+    }
+
+    fn divisor(&self) -> u32 {
+        if self.reduced { 2 } else { 1 }
+    }
+}
+
 struct Sink {
     flags: Flags,
+    budget: FrameBudget,
     region: Option<(u32, u32)>,
     canvas_base: Option<Size>,
     display_luid: Option<windows::Win32::Foundation::LUID>,
@@ -424,7 +504,7 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _control: InternalCaptureControl) -> Result<(), Self::Error> {
-        self.0.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), None)
+        self.0.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), None, false).map(|_| ())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
@@ -513,28 +593,37 @@ fn capture_window(window: HWND, options: &WindowOptions, mut sink: Sink, stop: &
     };
     let _ = unsafe { context.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true) };
     let thread_id = unsafe { GetCurrentThreadId() };
+    let target_height = transfer_height(&sink.flags.record);
     let handler = Arc::new(parking_lot::Mutex::new(Handler(sink)));
-    if let Some(candidate) = hook::check_window_candidate(window, options.game_capture, &options.game_capture_apps, true)
+    let mut started = Some(started);
+    let hook_allowed = handler.lock().0.flags.record.as_ref().is_none_or(|r| r.region.is_none());
+    if hook_allowed
+        && let Some(candidate) = hook::check_window_candidate(window, options.game_capture, &options.game_capture_apps, true)
         && let Ok(mut conn) = HookConnection::connect(
             &candidate,
             options.fps,
             hook::gl_backend_from_config(options.opengl_capture_mode),
+            target_height,
             &device,
         )
     {
-        let _ = started.send(thread_id);
+        if let Some(s) = started.take() { let _ = s.send(thread_id); }
         let hook_res = run_window_hook_loop(window, &device, &context, options.cursor, &handler, &mut conn, stop);
         let (api, swaps) = conn.api_and_swaps();
         *handler.lock().0.flags.shared.hook_stats.lock().unwrap() = Some((hook_api_label(api), swaps));
         drop(conn);
-        shut_down(&controller);
-        return hook_res;
+        // A loaded hook is not proof that the game publishes images. Keep
+        // the window target and fall back to the usual Windows path on timeout.
+        if !matches!(hook_res, Ok(false)) {
+            shut_down(&controller);
+            return hook_res.map(|_| ());
+        }
     }
     let unusable = Arc::new(Mutex::new(None));
     let mut on_frame: OnFrame = Box::new({
         let (handler, unusable) = (handler.clone(), unusable.clone());
         move |device: &_, context: &_, texture: &_, cursor: Option<CursorSample>| {
-            let used = handler.lock().0.frame(device, context, texture, cursor);
+            let used = handler.lock().0.frame(device, context, texture, cursor, true);
             if let Err(e) = &used {
                 *unusable.lock().unwrap() = Some(e.to_string());
             }
@@ -542,7 +631,6 @@ fn capture_window(window: HWND, options: &WindowOptions, mut sink: Sink, stop: &
         }
     });
     let timer = unsafe { SetTimer(None, 0, 250, None) };
-    let mut started = Some(started);
     let mut no_duplication: NoDuplication = None;
     let result = loop {
         if stop.load(Ordering::Acquire) {
@@ -743,31 +831,105 @@ fn monitor_bounds(monitor: isize) -> Option<Size> {
     }
 }
 
-fn monitor_hook_candidate(
+// On integrated Intel graphics WGL ownership changes can stall the game for
+// several ms even with a free texture. Keep the monitor route out of Java's
+// render loop in Auto. An explicit window or transfer mode still opts in.
+fn intel_integrated(device: &ID3D11Device) -> bool {
+    let Ok(desc) = (unsafe { device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+        .and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()) }) else { return false };
+    let name = String::from_utf16_lossy(&desc.Description).to_ascii_lowercase();
+    desc.VendorId == 0x8086 && (name.contains("hd graphics") || name.contains("iris"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Foreground {
+    hwnd: isize,
+    pid: u32,
+    tid: u32,
+}
+
+impl Foreground {
+    fn current() -> Option<Self> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (tid != 0 && pid != 0).then_some(Self { hwnd: hwnd.0 as isize, pid, tid })
+    }
+
+    fn window(self) -> HWND { HWND(self.hwnd as *mut _) }
+}
+
+// Heavy process, service and module checks run on a separate worker. A focus
+// transition invalidates even a still-fresh approval. Never reuse a late answer.
+struct Discovery {
+    request: mpsc::SyncSender<(Foreground, u64)>,
+    response: mpsc::Receiver<(u64, bool)>,
+    current: Option<Foreground>,
+    serial: u64,
+    pending: bool,
+    checked: Option<(Instant, bool)>,
+    geometry: Option<(Instant, bool)>,
     monitor: isize,
-    mode: GameCaptureMode,
-    small_windows: bool,
-    allowlist: &[String],
-) -> Option<HookCandidate> {
-    if mode == GameCaptureMode::Off {
-        return None;
+    small: bool,
+}
+
+impl Discovery {
+    fn start(monitor: isize, mode: GameCaptureMode, small: bool, apps: Vec<String>, prefer_desktop: bool) -> Self {
+        let (request, jobs) = mpsc::sync_channel::<(Foreground, u64)>(1);
+        let (results, response) = mpsc::channel();
+        let _ = thread::Builder::new().name("game-discovery".into()).spawn(move || {
+            let _background = super::sys::BackgroundThreadGuard::new();
+            while let Ok((key, serial)) = jobs.recv() {
+                if Foreground::current() != Some(key) {
+                    let _ = results.send((serial, false));
+                    continue;
+                }
+                let desktop = prefer_desktop && process_exe(key.pid)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("javaw.exe") || n.eq_ignore_ascii_case("java.exe"));
+                let ok = !desktop && hook::check_window_candidate(key.window(), mode, &apps, false)
+                    .is_some_and(|c| c.pid == key.pid && c.tid == key.tid);
+                if results.send((serial, ok)).is_err() { break; }
+            }
+        });
+        Self { request, response, current: None, serial: 0, pending: false, checked: None, geometry: None, monitor, small }
     }
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_invalid() || !shown(fg) {
-        return None;
-    }
-    let fg_mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) };
-    if fg_mon.0 as isize != monitor {
-        return None;
-    }
-    if !small_windows {
-        let is_max = unsafe { IsZoomed(fg).as_bool() };
-        let fills = fills_screen(fg) == Some(monitor);
-        if !is_max && !fills {
-            return None;
+
+    fn candidate(&mut self, failed: &HashMap<u32, Instant>) -> Option<HookCandidate> {
+        let key = Foreground::current();
+        if self.current != key {
+            self.current = key;
+            self.invalidate();
+            self.geometry = None;
         }
+        let key = key?;
+        let hwnd = key.window();
+        if failed.get(&key.pid).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { return None; }
+        if self.geometry.is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(100)) {
+            let eligible = shown(hwnd)
+                && unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }.0 as isize == self.monitor
+                && (self.small || unsafe { IsZoomed(hwnd).as_bool() } || fills_screen(hwnd) == Some(self.monitor));
+            self.geometry = Some((Instant::now(), eligible));
+            if !eligible { self.invalidate(); }
+        }
+        if !self.geometry?.1 { return None; }
+        while let Ok((serial, ok)) = self.response.try_recv() {
+            if serial == self.serial {
+                self.checked = Some((Instant::now(), ok));
+                self.pending = false;
+            }
+        }
+        if !self.pending && self.checked.is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(750)) {
+            self.pending = self.request.try_send((key, self.serial)).is_ok();
+        }
+        let (time, approved) = self.checked?;
+        (approved && time.elapsed() < Duration::from_secs(2)).then_some(HookCandidate { hwnd, pid: key.pid, tid: key.tid })
     }
-    hook::check_window_candidate(fg, mode, allowlist, false)
+
+    fn invalidate(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = false;
+        self.checked = None;
+    }
 }
 
 fn hook_api_label(api: hook_ipc::HookApi) -> &'static str {
@@ -803,28 +965,34 @@ fn run_window_hook_loop(
     handler: &Arc<parking_lot::Mutex<Handler>>,
     conn: &mut HookConnection,
     stop: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut last_frame = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if !drain_window_messages(stop) {
             break;
         }
         if !window_open(window.0 as isize) {
             handler.lock().0.ended();
-            return Ok(());
+            return Ok(true);
+        }
+        if last_frame.elapsed() > Duration::from_secs(3) {
+            return Ok(false);
         }
         let events = [conn.frame_event()];
-        let _ = unsafe { MsgWaitForMultipleObjectsEx(Some(&events), 12, QS_ALLINPUT, MWMO_ALERTABLE) };
-        if let Err(e) = conn.poll(device, context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q| {
+        let _ = unsafe { MsgWaitForMultipleObjectsEx(Some(&events), 32, QS_ALLINPUT, MWMO_ALERTABLE) };
+        conn.set_rate_divisor(handler.lock().0.budget.divisor());
+        if let Err(e) = conn.poll(device, context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q, pts| {
+            last_frame = Instant::now();
             handler
                 .lock()
                 .0
-                .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q))
+                .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q), pts, true)
                 .map_err(|err| err.to_string())
         }) {
             return Err(e);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 struct MonitorHookCapture {
@@ -844,6 +1012,7 @@ impl MonitorHookCapture {
         let small_windows = opts.game_capture_small_windows;
         let allowlist = opts.game_capture_apps.clone();
         let backend = hook::gl_backend_from_config(opts.opengl_capture_mode);
+        let target_height = transfer_height(&opts.record);
         let region_set = opts.record.as_ref().is_some_and(|r| r.region.is_some());
 
         let thread = thread::Builder::new()
@@ -862,15 +1031,14 @@ impl MonitorHookCapture {
                         let _ = unsafe { lock.SetMultithreadProtected(true) };
                     }
                     super::sys::boost_gpu_device(&device, game_priority);
-                    let initial_dup = if !region_set && monitor_hook_candidate(monitor, game_capture, small_windows, &allowlist).is_some() {
-                        None
-                    } else {
-                        match Screen::open_on(monitor, &device) {
-                            Ok(s) => Some(s),
-                            Err(e) => {
-                                let _ = started.send(Err(e.to_string()));
-                                return Ok(());
-                            }
+                    let prefer_desktop = game_priority && backend == hook_ipc::GlBackend::Auto && intel_integrated(&device);
+                    let apps = allowlist.clone();
+                    let mut discovery = Discovery::start(monitor, game_capture, small_windows, allowlist, prefer_desktop);
+                    let initial_dup = match Screen::open_on(monitor, &device) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            let _ = started.send(Err(e.to_string()));
+                            return Ok(());
                         }
                     };
                     let _ = started.send(Ok(()));
@@ -890,16 +1058,22 @@ impl MonitorHookCapture {
                         let candidate = if region_set {
                             None
                         } else {
-                            monitor_hook_candidate(monitor, game_capture, small_windows, &allowlist)
-                                .filter(|c| failed_pids.get(&c.pid).is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
+                            discovery.candidate(&failed_pids)
                         };
 
                         if let Some(cand) = candidate {
-                            cached_hooks.retain(|_, c| window_open(c.hwnd.0 as isize));
+                            cached_hooks.retain(|pid, c| window_open(c.hwnd.0 as isize) && (*pid != cand.pid || c.hwnd == cand.hwnd));
+                            // Require a fresh safety check at the attachment/resume boundary.
+                            if !hook::check_window_candidate(cand.hwnd, game_capture, &apps, false)
+                                .is_some_and(|c| c.pid == cand.pid && c.tid == cand.tid)
+                            {
+                                discovery.invalidate();
+                                continue;
+                            }
                             let connected = if cached_hooks.contains_key(&cand.pid) {
                                 Ok(())
                             } else {
-                                match HookConnection::connect(&cand, fps, backend, &device) {
+                                match HookConnection::connect(&cand, fps, backend, target_height, &device) {
                                     Ok(c) => {
                                         cached_hooks.insert(cand.pid, c);
                                         Ok(())
@@ -909,22 +1083,35 @@ impl MonitorHookCapture {
                             };
                             if let Err(_) = connected {
                                 failed_pids.insert(cand.pid, Instant::now());
+                                discovery.invalidate();
                             } else if let Some(conn) = cached_hooks.get_mut(&cand.pid) {
                                 conn.set_backend(backend);
                                 conn.set_active(true);
+                                let mut last_frame = Instant::now();
                                 let mut err_out = Ok(());
                                 while !stop.load(Ordering::Acquire) {
-                                    let still_eligible = monitor_hook_candidate(monitor, game_capture, small_windows, &allowlist)
+                                    let still_eligible = discovery.candidate(&failed_pids)
                                         .is_some_and(|c| c.pid == cand.pid && c.hwnd == cand.hwnd);
-                                    if !still_eligible || !window_open(conn.hwnd.0 as isize) {
+                                    if !still_eligible {
                                         break;
                                     }
-                                    let _ = unsafe { WaitForSingleObject(conn.frame_event(), 12) };
-                                    if let Err(e) = conn.poll(&device, &context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q| {
+                                    let _ = unsafe { WaitForSingleObject(conn.frame_event(), 32) };
+                                    if Foreground::current().is_none_or(|k| k.hwnd != cand.hwnd.0 as isize || k.pid != cand.pid) {
+                                        discovery.invalidate();
+                                        break;
+                                    }
+                                    if last_frame.elapsed() > Duration::from_secs(3) {
+                                        failed_pids.insert(cand.pid, Instant::now());
+                                        discovery.invalidate();
+                                        break;
+                                    }
+                                    conn.set_rate_divisor(handler.lock().0.budget.divisor());
+                                    if let Err(e) = conn.poll(&device, &context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q, pts| {
+                                        last_frame = Instant::now();
                                         handler
                                             .lock()
                                             .0
-                                            .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q))
+                                            .frame_with_query(active_dev, active_ctx, tex, size, cur, flip_y, Some(q), pts, true)
                                             .map_err(|err| err.to_string())
                                     }) {
                                         err_out = Err(e);
@@ -951,7 +1138,7 @@ impl MonitorHookCapture {
                                 let mut on_frame: OnFrame = Box::new({
                                     let (handler, unusable) = (handler.clone(), unusable.clone());
                                     move |dev: &_, ctx: &_, tex: &_, cur: Option<CursorSample>| {
-                                        let r = handler.lock().0.frame(dev, ctx, tex, cur);
+                                        let r = handler.lock().0.frame(dev, ctx, tex, cur, true);
                                         if let Err(e) = &r {
                                             *unusable.lock().unwrap() = Some(e.to_string());
                                         }
@@ -962,12 +1149,7 @@ impl MonitorHookCapture {
                                     fps,
                                     cursor,
                                     &stop,
-                                    &mut || {
-                                        region_set
-                                            || monitor_hook_candidate(monitor, game_capture, small_windows, &allowlist)
-                                                .filter(|c| failed_pids.get(&c.pid).is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
-                                                .is_none()
-                                    },
+                                    &mut || region_set || discovery.candidate(&failed_pids).is_none(),
                                     &mut on_frame,
                                 );
                                 if let Some(e) = unusable.lock().unwrap().take() {
@@ -1027,15 +1209,15 @@ impl Drop for MonitorHookCapture {
 impl Sink {
     fn new(flags: Flags, canvas_base: Option<Size>) -> Self {
         let display_luid = flags.display_luid;
-        Self { flags, region: None, canvas_base, display_luid }
+        Self { flags, budget: FrameBudget::default(), region: None, canvas_base, display_luid }
     }
 
     /// Forwards a captured D3D11 frame texture directly to the hardware encoder.
-    fn frame(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, cursor: Option<CursorSample>) -> Result<(), BoxError> {
+    fn frame(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, cursor: Option<CursorSample>, paced: bool) -> Result<u32, BoxError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
-        let _ = self.frame_with_query(device, context, texture, (desc.Width, desc.Height), cursor, false, None)?;
-        Ok(())
+        let _ = self.frame_with_query(device, context, texture, (desc.Width, desc.Height), cursor, false, None, 0, paced)?;
+        Ok(self.budget.divisor())
     }
 
     fn frame_with_query(
@@ -1047,13 +1229,16 @@ impl Sink {
         cursor: Option<CursorSample>,
         flip_y: bool,
         done_query: Option<&ID3D11Query>,
+        source_ns: u64,
+        paced: bool,
     ) -> Result<bool, BoxError> {
         let shared = &self.flags.shared;
+        shared.route.store(if source_ns != 0 { 3 } else if paced { 1 } else { 2 }, Ordering::Relaxed);
         shared.frames.fetch_add(1, Ordering::Relaxed);
         let init_size = self.canvas_base.unwrap_or(full);
 
         if let Some(rec) = &self.flags.record {
-            if shared.encoder.lock().unwrap().is_none() {
+            if shared.encoder.read().unwrap().is_none() {
                 let (area, is_region) = match crate::capture::recorded_area(rec.region, init_size)? {
                     Some(r) => {
                         self.region = Some((r.x, r.y));
@@ -1105,11 +1290,26 @@ impl Sink {
                         cb();
                     }
                 }
-                *shared.encoder.lock().unwrap() = Some(created);
+                *shared.encoder.write().unwrap() = Some(created);
                 *shared.sizes.lock().unwrap() = Some((input, output));
             }
-            if let Some(enc) = shared.encoder.lock().unwrap().as_ref() {
-                return Ok(enc.push_frame(texture, full, self.region, cursor, flip_y, done_query));
+            if let Some(enc) = shared.encoder.read().unwrap().as_ref() {
+                let now = Instant::now();
+                let adaptive = self.flags.game_priority && !self.flags.cfr && self.flags.fps >= 24;
+                if adaptive && !paced && self.budget.next.is_some_and(|next| now < next) {
+                    return Ok(false);
+                }
+                let age = if source_ns != 0 { hook::capture_age(source_ns) } else { Duration::ZERO };
+                let accepted = enc.push_frame(texture, full, self.region, cursor, flip_y, done_query, age, paced);
+                if let Some(timing) = &shared.timing {
+                    Timing::add(&timing.conversion, now.elapsed());
+                    if source_ns != 0 { Timing::add(&timing.arrival_age, age); }
+                }
+                if adaptive {
+                    let interval = Duration::from_secs_f64(1.0 / self.flags.fps as f64);
+                    self.budget.observe(enc.backlogged() || now.elapsed() + age > interval, now, self.flags.fps);
+                }
+                return Ok(accepted);
             }
         }
         Ok(false)
@@ -1168,7 +1368,7 @@ impl Session {
                 }
             }
             let mut sink = Sink::new(flags(&opts, &shared), None);
-            let on_frame = Box::new(move |device: &_, context: &_, texture: &_, cursor: Option<CursorSample>| sink.frame(device, context, texture, cursor));
+            let on_frame = Box::new(move |device: &_, context: &_, texture: &_, cursor: Option<CursorSample>| sink.frame(device, context, texture, cursor, true));
             let wake = shared.on_end.clone();
             let on_end = Box::new(move || {
                 if let Some(cb) = wake {
@@ -1212,7 +1412,7 @@ impl Session {
         {
             error = Some(e);
         }
-        (self.shared.encoder.lock().unwrap().take(), error)
+        (self.shared.encoder.write().unwrap().take(), error)
     }
 }
 
@@ -1267,6 +1467,24 @@ fn update_interval(fps: u32) -> MinimumUpdateIntervalSettings {
 fn min_interval_supported() -> bool {
     super::sys::init_com();
     GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_spike_does_not_throttle_and_sustained_pressure_recovers() {
+        let mut budget = FrameBudget::default();
+        let now = Instant::now();
+        budget.observe(true, now, 60);
+        budget.observe(false, now, 60);
+        assert_eq!(budget.divisor(), 1);
+        for _ in 0..3 { budget.observe(true, now, 60); }
+        assert_eq!(budget.divisor(), 2);
+        for _ in 0..60 { budget.observe(false, now, 60); }
+        assert_eq!(budget.divisor(), 1);
+    }
 }
 
 #[cfg(test)]

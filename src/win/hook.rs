@@ -114,6 +114,26 @@ const NON_GAME_EXES: &[&str] = &[
     "mmc.exe",
 ];
 
+/// Convert the producer QPC timestamp to a relative age, preserving the
+/// session clock's audio alignment and sleep adjustment across source changes.
+pub fn capture_age(ns: u64) -> Duration {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(time: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+    }
+    static FREQ: OnceLock<u64> = OnceLock::new();
+    let freq = *FREQ.get_or_init(|| {
+        let mut f = 0;
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1) as u64
+    });
+    let mut now = 0;
+    unsafe { QueryPerformanceCounter(&mut now) };
+    let now_ns = (now as u128 * 1_000_000_000 / freq as u128) as u64;
+    Duration::from_nanos(now_ns.saturating_sub(ns)).min(Duration::from_secs(1))
+}
+
 pub fn gl_backend_from_config(mode: OpenGlCaptureMode) -> GlBackend {
     match mode {
         OpenGlCaptureMode::Auto => GlBackend::Auto,
@@ -1017,8 +1037,8 @@ pub struct HookConnection {
     flip_y: bool,
     shared_textures: [Option<ID3D11Texture2D>; RING_SLOTS],
     shm: Option<SharedMem>,
-    shm_flip_buf: Vec<u8>,
-    upload_tex: Option<ID3D11Texture2D>,
+    upload_tex: [Option<ID3D11Texture2D>; RING_SLOTS],
+    interval_ns: u64,
     queries: [Option<ID3D11Query>; RING_SLOTS],
     in_flight: [Option<Instant>; RING_SLOTS],
     capture_luid: LUID,
@@ -1034,6 +1054,7 @@ impl HookConnection {
         candidate: &HookCandidate,
         fps: u32,
         backend: GlBackend,
+        transfer_height: u32,
         device: &ID3D11Device,
     ) -> Result<Self, String> {
         let pid = candidate.pid;
@@ -1044,6 +1065,7 @@ impl HookConnection {
         let ctrl_mem = SharedMem::create_rw(&ctrl_name(pid, nonce), size_of::<HookControlBlock>())?;
         let ctrl_blk = unsafe { &mut *ctrl_mem.view.cast::<HookControlBlock>() };
         ctrl_blk.init(hwnd_u64, fps, backend, true);
+        ctrl_blk.transfer_height.store(transfer_height, Ordering::Release);
 
         let frame_w = to_wide_null(&frame_event_name(pid, nonce));
         let frame_event = unsafe { CreateEventW(None, false, false, PCWSTR(frame_w.as_ptr())) }
@@ -1103,8 +1125,8 @@ impl HookConnection {
             flip_y: false,
             shared_textures: Default::default(),
             shm: None,
-            shm_flip_buf: Vec::new(),
-            upload_tex: None,
+            upload_tex: Default::default(),
+            interval_ns: hook_ipc::frame_interval_ns(fps),
             queries,
             in_flight: [None; RING_SLOTS],
             capture_luid,
@@ -1153,6 +1175,13 @@ impl HookConnection {
         self.ctrl().active.store(u32::from(active), Ordering::Release);
     }
 
+    pub fn set_rate_divisor(&self, divisor: u32) {
+        let ns = self.interval_ns * u64::from(divisor);
+        if self.ctrl().interval_ns.load(Ordering::Relaxed) != ns {
+            self.ctrl().interval_ns.store(ns, Ordering::Release);
+        }
+    }
+
     pub fn set_backend(&self, backend: GlBackend) {
         self.ctrl().gl_backend.store(backend as u32, Ordering::Relaxed);
     }
@@ -1161,13 +1190,13 @@ impl HookConnection {
         unsafe { &*self.ctrl.view.cast::<HookControlBlock>() }
     }
 
-    fn release_completed_slots(&mut self, capture_context: &ID3D11DeviceContext, force_drain: bool) {
+    fn release_completed_slots(&mut self, capture_context: &ID3D11DeviceContext) {
         let context = self.hook_device.as_ref().map_or(capture_context, |(_, c)| c).clone();
         for slot in 0..RING_SLOTS {
             let Some(started) = self.in_flight[slot] else { continue };
             let Some(query) = self.queries[slot].as_ref() else { continue };
-            let need_flush = force_drain || started.elapsed() >= Duration::from_millis(12);
-            if unsafe { query_done(&context, query, need_flush) } || (force_drain && started.elapsed() >= Duration::from_millis(25)) {
+            let need_flush = started.elapsed() >= Duration::from_millis(12);
+            if unsafe { query_done(&context, query, need_flush) } {
                 self.in_flight[slot] = None;
                 self.ctrl().mark_free(slot);
             }
@@ -1179,12 +1208,11 @@ impl HookConnection {
         if generation == 0 || generation == self.generation {
             return Ok(());
         }
-        let deadline = Instant::now() + Duration::from_millis(25);
-        while self.in_flight.iter().any(Option::is_some) && Instant::now() < deadline {
-            self.release_completed_slots(context, true);
-            if self.in_flight.iter().any(Option::is_some) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        // Retire the old generation without spinning or freeing its slot
+        // numbers in the new ring. The D3D runtime retains submitted resources.
+        if self.in_flight.iter().any(Option::is_some) {
+            unsafe { self.active_context(context).Flush() };
+            self.queries = Self::create_queries(self.active_device(device))?;
         }
         for slot in 0..RING_SLOTS {
             self.shared_textures[slot] = None;
@@ -1258,7 +1286,7 @@ impl HookConnection {
                 let shm = SharedMem::open_ro(&shm_name(self.pid, self.nonce, generation), total)
                     .ok_or_else(|| "failed to open hook shmem ring".to_owned())?;
                 self.shm = Some(shm);
-                let reuse_tex = self.upload_tex.as_ref().is_some_and(|_| self.width == w && self.height == h && self.dxgi_format == fmt);
+                let reuse_tex = self.upload_tex[0].as_ref().is_some_and(|_| self.width == w && self.height == h && self.dxgi_format == fmt);
                 if !reuse_tex {
                     let desc = D3D11_TEXTURE2D_DESC {
                         Width: w,
@@ -1272,9 +1300,10 @@ impl HookConnection {
                         CPUAccessFlags: 0,
                         MiscFlags: 0,
                     };
-                    let mut tex = None;
-                    unsafe { target_device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
-                    self.upload_tex = tex;
+                    for tex in &mut self.upload_tex {
+                        *tex = None;
+                        unsafe { target_device.CreateTexture2D(&desc, None, Some(tex)) }.map_err(|e| e.to_string())?;
+                    }
                 }
             }
             FrameKind::None => {}
@@ -1294,41 +1323,36 @@ impl HookConnection {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         cursor: bool,
-        mut on_frame: impl FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, (u32, u32), Option<CursorSample>, bool, &ID3D11Query) -> Result<bool, String>,
+        mut on_frame: impl FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, (u32, u32), Option<CursorSample>, bool, &ID3D11Query, u64) -> Result<bool, String>,
     ) -> Result<(), String> {
-        self.release_completed_slots(context, false);
         self.refresh_topology(device, context)?;
+        if self.generation == 0 || self.ctrl().generation.load(Ordering::Acquire) != self.generation {
+            return Ok(());
+        }
+        self.release_completed_slots(context);
         if self.kind == FrameKind::None || self.width < 2 || self.height < 2 {
             return Ok(());
         }
 
-        let Some((slot, _pts)) = self.ctrl().try_acquire_latest_ready() else {
+        let Some((slot, pts)) = self.ctrl().try_acquire_latest_ready() else {
             return Ok(());
         };
+        if self.ctrl().generation.load(Ordering::Acquire) != self.generation {
+            self.ctrl().mark_free(slot);
+            return Ok(());
+        }
         let active_dev = self.active_device(device).clone();
         let active_ctx = self.active_context(context).clone();
         let tex_owned: Option<ID3D11Texture2D> = match self.kind {
             FrameKind::DxgiSharedHandle => self.shared_textures[slot].clone(),
             FrameKind::ShmemBgra => {
-                if let (Some(shm), Some(upload)) = (self.shm.as_ref(), self.upload_tex.as_ref())
+                if let (Some(shm), Some(upload)) = (self.shm.as_ref(), self.upload_tex[slot].as_ref())
                     && let Some(slot_bytes) = shm_slot_bytes(self.width, self.height)
                 {
                     let src = unsafe { std::slice::from_raw_parts(shm.view.cast::<u8>().add(slot * slot_bytes), slot_bytes) };
-                    let upload_ptr = if self.flip_y {
-                        if self.shm_flip_buf.len() != slot_bytes {
-                            self.shm_flip_buf.resize(slot_bytes, 0);
-                        }
-                        let row_bytes = self.width as usize * 4;
-                        let h = self.height as usize;
-                        for (y, dst_row) in self.shm_flip_buf.chunks_exact_mut(row_bytes).enumerate() {
-                            let src_off = (h - 1 - y) * row_bytes;
-                            dst_row.copy_from_slice(&src[src_off..src_off + row_bytes]);
-                        }
-                        self.shm_flip_buf.as_ptr()
-                    } else {
-                        src.as_ptr()
-                    };
-                    unsafe { active_ctx.UpdateSubresource(upload, 0, None, upload_ptr.cast(), self.width * 4, 0) };
+                    // Rotate by ownership slot. The converter handles orientation
+                    // directly in the video processor or its shader fallback.
+                    unsafe { active_ctx.UpdateSubresource(upload, 0, None, src.as_ptr().cast(), self.width * 4, 0) };
                     Some(upload.clone())
                 } else {
                     None
@@ -1336,7 +1360,7 @@ impl HookConnection {
             }
             FrameKind::None => None,
         };
-        let frame_flip_y = self.flip_y && self.kind != FrameKind::ShmemBgra;
+        let frame_flip_y = self.flip_y;
         let Some(tex) = tex_owned else {
             self.ctrl().mark_free(slot);
             return Ok(());
@@ -1357,7 +1381,7 @@ impl HookConnection {
         };
 
         let query = self.queries[slot].clone().ok_or_else(|| "missing ring query".to_owned())?;
-        match on_frame(&active_dev, &active_ctx, &tex, (self.width, self.height), sample, frame_flip_y, &query) {
+        match on_frame(&active_dev, &active_ctx, &tex, (self.width, self.height), sample, frame_flip_y, &query, pts) {
             Ok(true) => {
                 self.in_flight[slot] = Some(Instant::now());
             }

@@ -153,6 +153,9 @@ impl ControlSession {
         handles: &[u64; RING_SLOTS],
     ) -> u32 {
         let ctrl = self.ctrl();
+        // Zero marks a transition. Release the new generation only once the
+        // complete handle set and dimensions are visible to the host.
+        ctrl.generation.store(0, Ordering::Release);
         ctrl.clear_slots();
         for (i, &h) in handles.iter().enumerate() {
             ctrl.slot_handles[i].store(h, Ordering::Relaxed);
@@ -246,7 +249,7 @@ impl FrameGate {
         if interval_ns == 0 {
             return;
         }
-        if self.next_due_ns == 0 || now_ns >= self.next_due_ns + interval_ns {
+        if self.next_due_ns == 0 || now_ns >= self.next_due_ns + interval_ns / 2 {
             self.next_due_ns = now_ns + interval_ns;
         } else {
             self.next_due_ns += interval_ns;

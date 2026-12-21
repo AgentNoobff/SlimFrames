@@ -101,7 +101,8 @@ pub struct HookControlBlock {
     pub host_alive: AtomicU32,
     pub active: AtomicU32,
     pub gl_backend: AtomicU32,
-    pub _pad0: u32,
+    /// Optional transfer height. Uses existing zeroed IPC v3 padding for old hosts.
+    pub transfer_height: AtomicU32,
     pub target_hwnd: AtomicU64,
     pub interval_ns: AtomicU64,
     pub generation: AtomicU32,
@@ -127,6 +128,7 @@ impl HookControlBlock {
         self.active.store(u32::from(active), Ordering::Relaxed);
         self.gl_backend.store(gl_backend as u32, Ordering::Relaxed);
         self.target_hwnd.store(target_hwnd, Ordering::Relaxed);
+        self.transfer_height.store(0, Ordering::Relaxed);
         self.interval_ns.store(frame_interval_ns(fps), Ordering::Relaxed);
         self.generation.store(0, Ordering::Relaxed);
         self.kind.store(FrameKind::None as u32, Ordering::Relaxed);
@@ -201,7 +203,9 @@ impl HookControlBlock {
         }
         let pts = self.slot_pts_qpc[target].load(Ordering::Relaxed);
         for idx in 0..RING_SLOTS {
-            if idx != target {
+            // A producer may have published a newer slot since the scan.
+            if idx != target && self.slot_state[idx].load(Ordering::Acquire) == SlotState::Ready as u32
+                && self.slot_pts_qpc[idx].load(Ordering::Relaxed) <= pts {
                 let _ = self.slot_state[idx].compare_exchange(
                     SlotState::Ready as u32,
                     SlotState::Free as u32,
@@ -214,7 +218,11 @@ impl HookControlBlock {
     }
 
     pub fn mark_free(&self, slot: usize) {
-        self.slot_state[slot].store(SlotState::Free as u32, Ordering::Release);
+        // A late query completion from an old generation must never erase a
+        // newly published or currently written slot.
+        let _ = self.slot_state[slot].compare_exchange(
+            SlotState::Reading as u32, SlotState::Free as u32, Ordering::AcqRel, Ordering::Acquire,
+        );
     }
 }
 
@@ -294,6 +302,17 @@ mod tests {
 
         ctrl.mark_free(s1);
         assert_eq!(ctrl.slot_state[s1].load(Ordering::Acquire), SlotState::Free as u32);
+    }
+
+    #[test]
+    fn late_gpu_completion_does_not_clobber_the_next_generation() {
+        let ctrl = zeroed_ctrl();
+        let slot = ctrl.try_acquire_write(0).unwrap();
+        ctrl.mark_free(slot);
+        assert_eq!(ctrl.slot_state[slot].load(Ordering::Acquire), SlotState::Writing as u32);
+        ctrl.publish_written(slot, 12);
+        ctrl.mark_free(slot);
+        assert_eq!(ctrl.try_acquire_latest_ready(), Some((slot, 12)));
     }
 
     #[test]

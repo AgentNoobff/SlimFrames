@@ -227,14 +227,18 @@ impl Resolution {
         }
     }
 
+    pub fn height_limit(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+        }
+    }
+
     /// Output size for a capture of `(w, h)`, keeping the aspect ratio and even dimensions.
     pub fn apply(self, (w, h): (u32, u32)) -> (u32, u32) {
-        let target = match self {
-            Self::Native => return (w & !1, h & !1),
-            Self::P1440 => 1440,
-            Self::P1080 => 1080,
-            Self::P720 => 720,
-        };
+        let Some(target) = self.height_limit() else { return (w & !1, h & !1) };
         if h <= target {
             return (w & !1, h & !1);
         }
@@ -700,7 +704,7 @@ Notes
 
 READY-TO-USE EXAMPLES
 ---------------------
-Example A - Best FPS for Minecraft Java (already the default)
+Example A - Game-first settings for Minecraft Java
 {
   "game_capture": "safe_list",
   "game_capture_apps": ["javaw.exe"],
@@ -827,7 +831,7 @@ Example C - Smaller replay and recording files
 ====================================================================
 
 "game_capture"
-  What it does       Lets SlimFrames read supported games directly inside their render loop so Windows desktop capture does not slow them down.
+  What it does       Enables direct capture for supported games. Auto can prefer Windows capture for smoother gameplay.
   Options
     "safe_list"      Fast capture turns on only for games listed in game_capture_apps (plus an explicitly chosen Window target), skipping protected anti-cheat processes.
     "all_games"      Fast capture attaches automatically to any compatible foreground OpenGL or Direct3D 10/11/12 game (still skips known anti-cheat titles).
@@ -837,7 +841,7 @@ Example C - Smaller replay and recording files
 "game_capture_small_windows"
   What it does       Controls what happens during Monitor capture when a hooked game shrinks to a small floating window (like pressing F11 in Minecraft).
   Options
-    true             Stays in fast game mode and frames just the game cleanly with black bars to preserve its aspect ratio (best FPS).
+    true             Keeps eligible direct capture active and fits the game into the output frame.
     false            Switches back to Windows screen capture so your taskbar and background windows stay visible around the small game window.
   Default            true
 
@@ -848,10 +852,10 @@ Example C - Smaller replay and recording files
 "opengl_capture_mode"
   What it does       Chooses how hooked OpenGL games like Minecraft Java hand each frame to SlimFrames.
   Options
-    "auto"           Uses fast GPU texture sharing ("fast_gpu") and falls back to "compatible" if unavailable. Best overall FPS and lowest GPU load at 1080p.
-    "fast_gpu"       Forces zero-copy GPU texture sharing. Best at 1080p and on NVIDIA or AMD GPUs.
-    "compatible"     Uses buffered system transfer. Can give smoother frame pacing on older Intel integrated graphics at 720p uncapped FPS, at the cost of extra memory bandwidth at 1080p.
-  Default            "auto"
+    "auto"           Uses desktop capture for Java on Intel HD, UHD or Iris with Game Priority and a monitor source.
+                     For other direct captures, tries a shared GPU worker first and then buffered transfers.
+    "fast_gpu"       Requests a shared GPU worker even for Java on Intel. Falls back to buffered transfers.
+    "compatible"     Uses buffered transfers. This can increase memory bandwidth use.
 
 "intel_fast_encode"
   What it does       Runs Intel QuickSync H.264 on Intel's dedicated fixed-function hardware block instead of 3D shader cores.
@@ -860,7 +864,7 @@ Example C - Smaller replay and recording files
   Default            true
 
 "game_priority"
-  What it does       Keeps SlimFrames at normal CPU and GPU scheduling priority so foreground games never get preempted mid-frame.
+  What it does       Lowers capture worker and GPU device priority and skips stale frames under load.
   Impact             Leave true for smoother game FPS. Turn false only if recordings drop frames on a busy PC.
   Options            true or false
   Default            true

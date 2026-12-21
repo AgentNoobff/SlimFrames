@@ -180,34 +180,61 @@ pub struct Com<T>(pub T);
 unsafe impl<T> Send for Com<T> {}
 unsafe impl<T> Sync for Com<T> {}
 
-pub type Outputs = media::Outputs<Com<Mp4>>;
-pub type PendingFile = media::PendingFile<Com<Mp4>>;
+// Live recordings get a bounded packet queue so slow disk writes never run
+// under the shared audio/video output lock. Replay saves already have a worker.
+pub enum FileWriter {
+    Live(std::sync::mpsc::SyncSender<(Stream, Packet)>, JoinHandle<Result<(), String>>),
+    Replay(Com<Mp4>),
+}
 
-impl Muxer for Com<Mp4> {
+pub type Outputs = media::Outputs<FileWriter>;
+pub type PendingFile = media::PendingFile<FileWriter>;
+
+impl Muxer for FileWriter {
     type Format = Com<IMFMediaType>;
 
     fn create(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String> {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let audio: Vec<IMFMediaType> = audio.iter().map(|a| a.0.clone()).collect();
-        Mp4::create(path, &video.0, &audio, start).map(Com).map_err(|e| e.to_string())
+        let path = path.to_owned();
+        let formats = (video.clone(), audio.to_vec());
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Stream, Packet)>(2048);
+        let task = thread::Builder::new().name("recording-writer".into()).spawn(move || {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|e| e.to_string())?;
+            let result = (|| {
+                let (video, audio) = formats;
+                let audio: Vec<_> = audio.into_iter().map(|a| a.0).collect();
+                let mp4 = Mp4::create(&path, &video.0, &audio, start)?;
+                for (stream, packet) in rx {
+                    mp4.write(stream, &packet)?;
+                }
+                mp4.finish()
+            })();
+            unsafe { CoUninitialize() };
+            result.map_err(|e| e.to_string())
+        }).map_err(|e| e.to_string())?;
+        Ok(Self::Live(tx, task))
     }
 
     fn create_replay(path: &Path, video: &Self::Format, audio: &[Self::Format], start: i64) -> Result<Self, String> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let audio: Vec<IMFMediaType> = audio.iter().map(|a| a.0.clone()).collect();
-        Mp4::create_replay(path, &video.0, &audio, start).map(Com).map_err(|e| e.to_string())
+        Mp4::create_replay(path, &video.0, &audio, start).map(|m| Self::Replay(Com(m))).map_err(|e| e.to_string())
     }
 
     fn write(&self, stream: Stream, packet: &Packet) -> Result<(), String> {
-        self.0.write(stream, packet).map_err(|e| e.to_string())
+        match self {
+            Self::Live(tx, _) => tx.try_send((stream, packet.clone())).map_err(|e| format!("MP4 queue: {e}")),
+            Self::Replay(file) => file.0.write(stream, packet).map_err(|e| e.to_string()),
+        }
     }
 
     fn finish(self) -> Result<(), String> {
-        self.0.finish().map_err(|e| e.to_string())
-    }
-
-    fn finish_replay(self) -> Result<(), String> {
-        self.0.finish_replay().map_err(|e| e.to_string())
+        match self {
+            Self::Live(tx, task) => {
+                drop(tx);
+                task.join().map_err(|_| "MP4 writer stopped unexpectedly".to_string())?
+            }
+            Self::Replay(file) => file.0.finish_replay().map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -219,7 +246,7 @@ struct Canvas {
     scaler: Option<SizedScaler>,
     blit_flip: Option<Com<BlitFlip>>,
     cursor: Option<Com<CursorOverlay>>,
-    direct_vp: bool,
+    failed_direct: Option<((u32, u32), Instant)>,
 }
 
 struct SameLuidFallback {
@@ -316,6 +343,19 @@ struct Inner {
 }
 
 impl Inner {
+    fn enqueue(&self, pts: i64, slot: usize) {
+        let mut queue = self.queue.lock().unwrap();
+        // Keep the large surface pool for hardware references. Only supersede
+        // unsubmitted frames, never a surface owned by a codec or keepalive.
+        if self.game_priority && !self.cfr && queue.frames.len() >= 2 {
+            queue.frames.pop_front();
+            self.lagged.fetch_add(1, Ordering::Relaxed);
+        }
+        queue.frames.push_back((pts, slot));
+        drop(queue);
+        self.queued.notify_one();
+    }
+
     fn record_error(&self, error: String) {
         self.output.lock().unwrap().record_error(error);
         if let Some(cb) = &self.on_error {
@@ -477,13 +517,15 @@ impl Encoder {
         cursor: Option<CursorSample>,
         flip_y: bool,
         done_query: Option<&ID3D11Query>,
+        age: Duration,
+        paced: bool,
     ) -> bool {
         if self.inner.stop.load(Ordering::Acquire) {
             return false;
         }
         let started = self.inner.started.load(Ordering::Acquire);
-        let pts = if started { clock_ticks(self.inner.clock.elapsed()) } else { 0 };
-        if done_query.is_none() && !self.throttle.lock().unwrap().accept(started, pts) {
+        let pts = if started { clock_ticks(self.inner.clock.elapsed().saturating_sub(age)) } else { 0 };
+        if !paced && !self.throttle.lock().unwrap().accept(started, pts) {
             return false;
         }
         let placement = placement((w, h), self.input, region);
@@ -524,8 +566,7 @@ impl Encoder {
             }
             gpu.first_frame_delivered = true;
             self.route_mode.store(0, Ordering::Relaxed);
-            self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
-            self.inner.queued.notify_one();
+            self.inner.enqueue(pts, slot);
             return true;
         }
 
@@ -536,8 +577,7 @@ impl Encoder {
                 Ok(Some(slot)) => {
                     gpu.first_frame_delivered = true;
                     self.route_mode.store(1, Ordering::Relaxed);
-                    self.inner.queue.lock().unwrap().frames.push_back((pts, slot));
-                    self.inner.queued.notify_one();
+                    self.inner.enqueue(pts, slot);
                     return true;
                 }
                 Ok(None) => return false,
@@ -730,7 +770,10 @@ impl Encoder {
         let bridge = gpu.cross_gpu.as_mut().unwrap();
 
         if bridge.pending == BRIDGE_SLOTS {
-            self.transfer_oldest_cross_gpu_slot(bridge, &enc_ctx, true, first_delivered)?;
+            if !self.transfer_oldest_cross_gpu_slot(bridge, &enc_ctx, !self.inner.game_priority, first_delivered)? {
+                self.inner.lagged.fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
         }
 
         let w = bridge.write_idx;
@@ -763,6 +806,7 @@ impl Encoder {
         bridge.pending += 1;
 
         while bridge.pending > 0 {
+            // The first frame may be the only one on a static desktop.
             let force_wait = !*first_delivered;
             if !self.transfer_oldest_cross_gpu_slot(bridge, &enc_ctx, force_wait, first_delivered)? {
                 break;
@@ -847,8 +891,7 @@ impl Encoder {
         bridge.read_idx = (r + 1) % BRIDGE_SLOTS;
         bridge.pending -= 1;
         *first_delivered = true;
-        self.inner.queue.lock().unwrap().frames.push_back((pts, enc_slot));
-        self.inner.queued.notify_one();
+        self.inner.enqueue(pts, enc_slot);
         Ok(true)
     }
 
@@ -887,6 +930,10 @@ impl Encoder {
             Ok(packets) => self.inner.output.lock().unwrap().audio(track, packets),
             Err(e) => self.inner.record_error(e.to_string()),
         }
+    }
+
+    pub fn backlogged(&self) -> bool {
+        self.inner.game_priority && self.inner.queue.lock().unwrap().frames.len() >= 2
     }
 
     pub fn stats(&self) -> (u64, u64) {
@@ -1059,14 +1106,16 @@ fn convert_on_canvas(
     cursor: Option<CursorSample>,
     flip_y: bool,
 ) -> windows::core::Result<()> {
-    if cursor.is_none() && gpu.direct_vp && (!flip_y || gpu.converter.0.supports_mirror()) {
+    let retry_direct = gpu.failed_direct.is_none_or(|(old_size, at)| {
+        old_size != size || at.elapsed() > Duration::from_secs(2)
+    });
+    if cursor.is_none() && retry_direct && (!flip_y || gpu.converter.0.supports_mirror()) {
         if let Some((src_rect, dst_rect)) = direct_rects(size, input, output, placement, stretch_16_9, area) {
             if gpu.converter.0.convert_direct(slot, source, size, src_rect, dst_rect, flip_y).is_ok() {
+                gpu.failed_direct = None;
                 return Ok(());
             }
-            if !flip_y {
-                gpu.direct_vp = false;
-            }
+            gpu.failed_direct = Some((size, Instant::now()));
         }
     }
 
@@ -1097,6 +1146,10 @@ fn convert_on_canvas(
                 flipped_on_canvas = true;
             }
         }
+        if flip_y && !flipped_on_canvas && (cursor.is_some() || !gpu.converter.0.supports_mirror()) {
+            // Never silently write an upside-down frame when shader setup fails.
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         if !flipped_on_canvas {
             match *placement {
                 Placement::Copy => {
@@ -1117,7 +1170,7 @@ fn convert_on_canvas(
         }
         if let Some(sample) = cursor {
             let origin = if let Placement::Crop(o) = *placement { Some(o) } else { None };
-            let (cx, cy, scale) = map_cursor_placement(sample.x, sample.y, origin, scaled_rect, size);
+            let (cx, cy, scale) = map_cursor_placement(sample.x, sample.y, origin, scaled_rect, sample.source_size);
             if gpu.cursor.is_none() {
                 gpu.cursor = CursorOverlay::new(device).ok().map(Com);
             }
@@ -1265,7 +1318,7 @@ fn create_canvas_with_slots(
         scaler: None,
         blit_flip: None,
         cursor: None,
-        direct_vp: true,
+        failed_direct: None,
     })
 }
 
@@ -1336,7 +1389,7 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
         keepalive_deadline.saturating_duration_since(now)
     } else {
         // Drain HaveOutput events promptly while surfaces are in flight.
-        keepalive_deadline.saturating_duration_since(now).min(Duration::from_millis(2))
+        keepalive_deadline.saturating_duration_since(now).min(Duration::from_millis(if inner.game_priority { 5 } else { 2 }))
     };
     let (mut queue, result) = inner.queued.wait_timeout(queue, wait).unwrap();
     if let Some((pts, slot)) = queue.take() {

@@ -2,6 +2,20 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.5.0] - 2026-12-21
+
+### Changed
+
+- Game Priority now lowers capture worker and GPU device priority, drops stale queued frames and temporarily reduces variable-rate capture under sustained load.
+- Auto monitor capture uses Windows capture for Java games on Intel HD, UHD and Iris graphics with Game Priority enabled. Monitor recordings can include other visible windows.
+- Direct OpenGL capture moves GPU sharing to a worker and can downscale before transfer. Buffered capture uses rotating uploads and GPU orientation correction.
+- Game detection runs in the background with fresh eligibility checks before attaching or resuming. Stalled hooks fall back to Windows capture.
+- Desktop capture coalesces updates between frames. Recording writes run on a separate worker, and replay trimming uses a keyframe index.
+
+### Added
+
+- Replay status shows the active capture path and encoder. Optional aggregate timing logs are available through `SLIMFRAMES_PERF_LOG`.
+
 ## [0.4.2] - 2026-12-16
 
 ### Fixed

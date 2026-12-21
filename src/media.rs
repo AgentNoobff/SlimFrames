@@ -426,13 +426,16 @@ struct Ring {
     length: i64,
     video: VecDeque<Packet>,
     audio: Vec<VecDeque<Packet>>,
+    /// Absolute packet indices let eviction skip entire GOPs without scanning every frame.
+    keyframes: VecDeque<(u64, i64)>,
+    head: u64,
     /// A keyframe was asked for and has not come yet.
     asked: bool,
 }
 
 impl Ring {
     fn new(length: i64) -> Self {
-        Self { length, video: VecDeque::new(), audio: Vec::new(), asked: false }
+        Self { length, video: VecDeque::new(), audio: Vec::new(), keyframes: VecDeque::new(), head: 0, asked: false }
     }
 
     /// Keeps `packet` and returns true if a keyframe should be requested. Old video is trimmed one
@@ -445,18 +448,17 @@ impl Ring {
         let oldest_needed = packet.time - self.length;
         if packet.key {
             self.asked = false;
+            self.keyframes.push_back((self.head + self.video.len() as u64, packet.time));
         }
         self.video.push_back(packet);
-        // Drop whole keyframe intervals while the next keyframe still covers `length`.
-        while let Some(next) = self.video.iter().skip(1).position(|p| p.key).map(|i| i + 1)
-            && self.video[next].time <= oldest_needed
-        {
-            self.video.drain(..next);
+        while let Some(&(index, _)) = self.keyframes.get(1).filter(|(_, t)| *t <= oldest_needed) {
+            self.video.drain(..(index - self.head) as usize);
+            self.head = index;
+            self.keyframes.pop_front();
         }
         self.trim_audio();
-        // With a later keyframe, the old video goes once that one is old enough.
-        let too_long = self.video.front().is_some_and(|first| first.time < oldest_needed - self.length)
-            && !self.video.iter().skip(1).any(|p| p.key);
+        let too_long = self.keyframes.len() == 1
+            && self.video.front().is_some_and(|first| first.time < oldest_needed - self.length);
         let ask = too_long && !self.asked;
         self.asked |= ask;
         ask

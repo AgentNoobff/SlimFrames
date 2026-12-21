@@ -179,7 +179,7 @@ fn selftest(args: &[String]) -> Result<(), String> {
             shared.encoder_ready.clone(),
             shared.clock.clone(),
             move |track, pcm| {
-                if let Some(enc) = shared.encoder.lock().unwrap().as_ref() {
+                if let Some(enc) = shared.encoder.read().unwrap().as_ref() {
                     enc.push_audio(track, pcm);
                 }
             },

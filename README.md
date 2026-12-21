@@ -166,7 +166,7 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 - **Low-overhead background daemon** uses a hidden Win32 message-only window (`HWND_MESSAGE`), system tray icon, global hotkeys, and an on-demand Direct2D settings window
 - **GPU-resident video pipeline** captures screens via DXGI Desktop Duplication, individual windows via Windows Graphics Capture, and supported OpenGL and Direct3D 10/11/12 games directly in-process via fast game capture, converts and scales via `ID3D11VideoProcessor` (with a pipelined staging bridge on multi-GPU setups), draws a cached D3D11 cursor quad without GDI GPU interop, and encodes H.264, HEVC, or AV1 through native NVIDIA NVENC, AMD AMF, Intel QuickSync or oneVPL VDEnc, or Media Foundation encoders (with automatic H.264 fallback)
 - **Instant replay and on-demand recording** keeps a rolling 5 to 600 second buffer in RAM while allowing full MP4 recordings on the same encoder session with no extra encode pass
-- **Game-first priority mode** keeps normal CPU and WDDM GPU scheduling priority by default (`game_priority`) so recording does not starve foreground games
+- **Game-first priority mode** lowers capture and encoder worker priority and the recorder GPU device priority by default (`game_priority`) so recording does not starve foreground games
 - **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, per-device selection, separate MP4 audio tracks, and a built-in limiter
 - **Crash-safe H.264 recordings** writes fragmented MP4 during H.264 capture and converts to standard seekable MP4 on finish, automatically repairing unfinished files on next launch (HEVC and AV1 write standard MP4 directly)
 - **Capture-excluded feedback and updates** shows a native GDI status pill and update prompt marked `WDA_EXCLUDEFROMCAPTURE` so notifications never appear in your clips, with automatic GitHub release checks and self-updating (`auto_update`)
@@ -197,7 +197,7 @@ Right-click or left-click the tray icon and choose **Settings...** to configure 
 | `stretch_16_9` | `false` | Stretch narrower sources to fill a 16:9 canvas |
 | `cursor` | `true` | Draw the mouse cursor in captures |
 | `cfr` | `false` | Repeat duplicate frames at a constant cadence instead of variable frame rate |
-| `game_priority` | `true` | Keep normal process and GPU priority so games are not preempted |
+| `game_priority` | `true` | Lower capture worker and GPU device priority and skip stale frames under load |
 | `intel_fast_encode` | `true` | Legacy alias for enabling Intel QuickSync fixed-function VDEnc in `"auto"` mode |
 | `encoder_backend` | `"auto"` | Encoder engine (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"mf"`) |
 | `encoder_preset` | `"balanced"` | Speed vs quality balance (`"fast"`, `"balanced"`, or `"quality"`) |
@@ -222,12 +222,13 @@ Right-click or left-click the tray icon and choose **Settings...** to configure 
 
 ## Game Capture and Performance Settings
 
-Windows screen capture forces extra desktop compositor copies on OpenGL games such as Minecraft Java, which hurts frame rates on integrated GPUs. SlimFrames avoids those extra copies by default while keeping normal desktop capture for everything else.
+With Game Priority enabled, monitor capture in Auto uses Windows desktop capture for Java on Intel HD, UHD and Iris graphics. This avoids the synchronous OpenGL handoff that can delay Minecraft on those GPUs. A monitor recording can include other visible windows. Select a Window source to limit capture to one app.
 
-- **How `game_capture` works** When set to `"safe_list"` (default), SlimFrames activates fast in-process OpenGL and Direct3D 10/11/12 capture automatically whenever an allowed app like `javaw.exe` is focused, or when you explicitly target a window via `source`. Choosing `"all_games"` hooks any compatible foreground OpenGL or Direct3D 10/11/12 game, while `"off"` restricts SlimFrames strictly to Windows capture. Known kernel and user-mode anti-cheat modules and services are detected and skipped automatically.
-- **Fullscreen, Alt+Tab, and small windows** During monitor capture, tabbing out of a hooked game returns seamlessly to Desktop Duplication within one or two frames without splitting your MP4 or stopping your replay buffer. When you shrink a hooked game into a small floating window (such as pressing `F11` in Minecraft), `"game_capture_small_windows": true` keeps fast game capture active and fits the game into your output resolution with clean black bars. Setting it to `false` switches back to Windows screen capture so your taskbar and background apps remain visible around the small window.
-- **OpenGL transfer (`opengl_capture_mode`)** `"auto"` picks `"fast_gpu"` (Direct3D-OpenGL texture sharing) when supported and falls back to `"compatible"` (buffered transfers). `"fast_gpu"` gives the lowest GPU usage and highest throughput at 1080p on both Intel integrated graphics and NVIDIA/AMD GPUs. `"compatible"` can smooth frame pacing (1% lows) at 720p uncapped FPS on older Intel drivers at the cost of extra memory bandwidth at 1080p.
-- **Intel Fast Encode (`intel_fast_encode`) and `game_priority`** Enabling `intel_fast_encode` moves QuickSync H.264 off 3D Execution Units onto Intel's dedicated fixed-function VDEnc engine, and `game_priority` keeps SlimFrames from preempting foreground games on Windows GPU scheduling.
+- **Game capture.** Safe List checks allowed apps and compatible foreground windows. All Games broadens the eligible set. Both check known anti-cheat services and modules before attaching. Off uses Windows capture only. Explicit window targets bypass the app list and still undergo safety checks.
+- **Direct OpenGL capture.** Fast GPU requests a shared graphics context. The render callback submits a local copy when a free buffer is available. A worker performs the Direct3D transfer. If sharing fails, SlimFrames can use buffered transfers. Compatible selects that buffered method directly. Supported single-sample OpenGL sources scale down before transfer.
+- **Game Priority.** The recorder discards stale queued frames before encoding. During sustained overload, variable-rate capture at 24 FPS or higher can temporarily run at half the selected rate. Full rate resumes when processing catches up. The tray reports the replay capture path and encoder. Changing capture settings restarts replay and clears its history.
+- **Optional performance log.** Set `SLIMFRAMES_PERF_LOG` to a writable file path before launch for one aggregate sample per second. Frame totals count source frames, encoder submissions and queue drops since session start. Timing fields give the upper edge of the 95th percentile bucket for host submission time and hook frame age in milliseconds, capped at 16. Zero indicates no samples. Neither measures game presentation timing. Logging is off by default.
+- **Intel Fast Encode (`intel_fast_encode`) and `game_priority`** Enabling `intel_fast_encode` moves QuickSync H.264 off 3D Execution Units onto Intel's dedicated fixed-function VDEnc engine, and `game_priority` requests lower scheduling priority for the recorder.
 
 ## Codec Guide
 
