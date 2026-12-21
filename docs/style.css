@@ -73,7 +73,7 @@ svg:not([fill]) {
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
 .skip, .skip:hover { position: fixed; top: -6em; left: var(--gutter); background: var(--ink); color: var(--paper); padding: 10px 16px }
-.skip:focus { top: 10px }
+.skip:focus { top: 10px; z-index: 30 }
 
 header { border-bottom: 1px solid var(--rule) }
 .topbar, nav, .actions, .actions a { display: flex; align-items: center }
@@ -82,6 +82,7 @@ header { border-bottom: 1px solid var(--rule) }
 .wordmark span { color: var(--accent) }
 nav { gap: clamp(18px, 3vw, 42px); font-size: 13px; font-weight: 700; color: var(--muted) }
 nav a { line-height: 44px }
+.menu-button { display: none }
 .theme {
   width: 44px;
   height: 44px;
@@ -191,9 +192,19 @@ kbd {
   position: absolute;
   inset: var(--depth) var(--depth) 0 0;
   z-index: -1;
-  transform: translate3d(var(--distance), calc(-1 * var(--distance)), 0);
   border-color: color-mix(in srgb, var(--thread) calc(92% - var(--index) * 10%), transparent);
-  animation: fan 1.15s cubic-bezier(.25, .1, .25, 1);
+}
+.introduced .frame { animation: lift .85s ease-in-out .18s }
+@keyframes lift {
+  50% {
+    transform: translateY(-4px) scale(1.015);
+    border-color: var(--accent);
+    box-shadow: 0 6px 24px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+}
+.introduced .outline {
+  transform: translate3d(var(--distance), calc(-1 * var(--distance)), 0);
+  animation: fan 1.15s cubic-bezier(.25, .1, .25, 1) .95s backwards;
 }
 @keyframes fan {
   from { transform: translate3d(0, 0, 0) }
@@ -255,8 +266,67 @@ input::-moz-range-thumb {
   .actions { margin-top: 24px; gap: 22px }
 }
 @media (max-width: 600px) {
-  .topbar { flex-wrap: wrap; padding-top: 7px }
-  nav { order: 1; width: 100%; gap: 6px; justify-content: space-between; padding-block: 2px }
+  html { scroll-padding-top: 68px }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: color-mix(in srgb, var(--paper) 94%, transparent);
+  }
+  .topbar { min-height: 57px; flex-wrap: wrap }
+  .wordmark { margin-right: auto }
+  .theme { margin-left: 6px }
+  .theme:hover { background: color-mix(in srgb, var(--accent) 6%, transparent) }
+  .menu-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    width: 44px;
+    height: 44px;
+    touch-action: manipulation;
+    transition: transform .12s ease;
+  }
+  .menu-button:active { transform: scale(.92) }
+  .menu-button span {
+    width: 20px;
+    height: 1.5px;
+    background: var(--ink);
+    border-radius: 1px;
+    transition: transform .24s cubic-bezier(.16, 1, .3, 1), background-color .2s ease;
+  }
+  .menu-button:hover span { background: var(--link) }
+  .menu-button[aria-expanded="true"] span:first-child { transform: translateY(3.75px) rotate(45deg) }
+  .menu-button[aria-expanded="true"] span:last-child { transform: translateY(-3.75px) rotate(-45deg) }
+  html:not([data-theme]) nav { width: 100%; justify-content: space-between; gap: 4px; font-size: 11px }
+  [data-theme] nav {
+    position: absolute;
+    top: 57px;
+    inset-inline: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 8px var(--gutter) 16px;
+    background: var(--paper);
+    border-bottom: 1px solid var(--rule);
+    box-shadow: 0 16px 36px -8px rgb(0 0 0 / 12%);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(-8px);
+    transition: opacity .22s, transform .24s, visibility .24s;
+    transition-timing-function: cubic-bezier(.16, 1, .3, 1);
+  }
+  [data-theme="dark"] nav { box-shadow: 0 16px 36px -8px rgb(0 0 0 / 55%) }
+  [data-theme] nav.is-open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
+  nav a { padding: 12px 0; min-height: 44px; line-height: 1.65 }
+  nav a + a { border-top: 1px solid color-mix(in srgb, var(--rule) 45%, transparent) }
   main { padding-block: clamp(36px, 5vh, 56px) }
   .install { font-size: 13px; text-wrap: pretty }
   .actions { gap: 18px }
@@ -268,13 +338,11 @@ input::-moz-range-thumb {
   .actions { gap: 12px }
   .actions .download { padding-inline: 12px }
   .source svg { display: none }
-  nav { font-size: 12px }
 }
 @media (max-width: 340px) {
   .actions { flex-direction: column; align-items: stretch; gap: 8px }
   .actions a { justify-content: center }
   .source .view { display: inline }
-  nav { font-size: 11px }
 }
 .guide { display: block; max-width: calc(680px + 2 * var(--gutter)); padding-block: clamp(36px, 7vw, 86px) }
 .guide h1 { font-size: clamp(36px, 5.2vw, 64px); text-wrap: balance }

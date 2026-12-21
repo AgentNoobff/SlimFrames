@@ -94,14 +94,15 @@ function tick(now) {
   else animation = requestAnimationFrame(tick)
 }
 
-play.addEventListener("click", () => {
-  if (animation) return pause()
+function resume() {
   if (slider.valueAsNumber === duration) slider.value = 0
   start = performance.now() - slider.valueAsNumber * 1000
   play.classList.add("playing")
   play.setAttribute("aria-label", "Pause replay example")
   animation = requestAnimationFrame(tick)
-})
+}
+
+play.addEventListener("click", () => animation ? pause() : resume())
 
 slider.addEventListener("input", () => {
   pause()
@@ -114,3 +115,18 @@ controls.hidden = false
 new ResizeObserver(resize).observe(canvas)
 new MutationObserver(resize).observe(document.documentElement, { attributeFilter: ["data-theme"] })
 resize()
+
+// Give the one-time introduction a chance to be seen on shorter screens.
+const intro = new IntersectionObserver(([entry]) => {
+  if (!entry.isIntersecting || entry.intersectionRatio < .5 || document.hidden) return
+  intro.disconnect()
+  document.removeEventListener("visibilitychange", observeIntro)
+  reel.classList.add("introduced")
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches && !animation && !slider.valueAsNumber) resume()
+}, { threshold: .5 })
+function observeIntro() {
+  intro.disconnect()
+  if (!document.hidden) intro.observe(canvas)
+}
+document.addEventListener("visibilitychange", observeIntro)
+observeIntro()

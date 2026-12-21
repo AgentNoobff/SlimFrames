@@ -13,6 +13,27 @@ setTheme()
 document.addEventListener("DOMContentLoaded", () => {
   const toggle = document.querySelector(".theme")
   toggle.hidden = false
+  const menu = document.querySelector(".menu-button")
+  const nav = document.querySelector("#site-nav")
+  menu.hidden = false
+
+  function setMenu(open) {
+    menu.setAttribute("aria-expanded", open)
+    menu.setAttribute("aria-label", open ? "Close navigation" : "Open navigation")
+    nav.classList.toggle("is-open", open)
+  }
+  menu.addEventListener("click", () => setMenu(!nav.classList.contains("is-open")))
+  document.addEventListener("click", event => {
+    if (nav.classList.contains("is-open") && !menu.contains(event.target)) setMenu(false)
+  })
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && nav.classList.contains("is-open")) {
+      setMenu(false)
+      menu.focus()
+    }
+  })
+  matchMedia("(min-width: 601px)").addEventListener("change", () => setMenu(false))
+
   setTheme()
   preference.addEventListener("change", setTheme)
   toggle.addEventListener("click", () => {
