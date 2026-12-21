@@ -37,7 +37,10 @@
   --on-accent: #171b18;
 }
 
-* { box-sizing: border-box }
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
 [hidden] { display: none !important }
 ::selection { color: var(--on-accent); background: var(--accent) }
 body {
