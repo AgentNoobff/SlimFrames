@@ -116,13 +116,17 @@ new ResizeObserver(resize).observe(canvas)
 new MutationObserver(resize).observe(document.documentElement, { attributeFilter: ["data-theme"] })
 resize()
 
+// Start the clip on the first frame of the fade, after the bounce and expansion.
+reel.addEventListener("animationstart", event => {
+  if (event.animationName === "reveal" && !document.hidden && !animation && !slider.valueAsNumber) resume()
+})
+
 // Give the one-time introduction a chance to be seen on shorter screens.
 const intro = new IntersectionObserver(([entry]) => {
   if (!entry.isIntersecting || entry.intersectionRatio < .5 || document.hidden) return
   intro.disconnect()
   document.removeEventListener("visibilitychange", observeIntro)
   reel.classList.add("introduced")
-  if (!matchMedia("(prefers-reduced-motion: reduce)").matches && !animation && !slider.valueAsNumber) resume()
 }, { threshold: .5 })
 function observeIntro() {
   intro.disconnect()

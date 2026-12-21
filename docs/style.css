@@ -183,6 +183,7 @@ kbd {
   isolation: isolate;
 }
 .frame, .outline {
+  visibility: hidden;
   background: var(--paper);
   border-radius: 9px;
   border: 1.5px solid var(--ink);
@@ -194,20 +195,55 @@ kbd {
   z-index: -1;
   border-color: color-mix(in srgb, var(--thread) calc(92% - var(--index) * 10%), transparent);
 }
-.introduced .frame { animation: lift .85s ease-in-out .18s }
-@keyframes lift {
-  50% {
-    transform: translateY(-4px) scale(1.015);
-    border-color: var(--accent);
-    box-shadow: 0 6px 24px color-mix(in srgb, var(--accent) 16%, transparent);
+.introduced .frame, .introduced .outline { visibility: visible }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Center the dot on the player, excluding the space reserved for the stack. */
+  .introduced::before {
+    content: "";
+    position: absolute;
+    inset: var(--depth) var(--depth) 0 0;
+    margin: auto;
+    box-sizing: border-box;
+    width: calc(100% - var(--depth));
+    height: calc(100% - var(--depth));
+    background: var(--paper);
+    border: 1.5px solid var(--ink);
+    border-radius: 9px;
+    z-index: -1;
+    animation: bounce .92s backwards, expand .48s cubic-bezier(.7, 0, .12, 1) .92s backwards;
   }
+  .introduced .frame { animation: reveal .55s ease-out 1.4s backwards }
+}
+@keyframes bounce {
+  0% { opacity: 0; transform: translateY(-84px) scale(.45); animation-timing-function: ease-out }
+  16% { opacity: 1; transform: translateY(-72px); animation-timing-function: cubic-bezier(.4, 0, 1, 1) }
+  39% { transform: translateY(0) scale(.9, 1.12) }
+  43% { transform: translateY(3px) scale(1.26, .74); animation-timing-function: cubic-bezier(0, 0, .35, 1) }
+  68% { transform: translateY(-36px); animation-timing-function: cubic-bezier(.55, 0, 1, 1) }
+  91% { transform: translateY(0) scale(.96, 1.04) }
+  95% { transform: translateY(2px) scale(1.14, .86) }
+  100% { transform: none }
+}
+@keyframes expand {
+  from {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  42% { background: var(--paper); border-color: var(--ink) }
+}
+@keyframes reveal {
+  from { opacity: 0; visibility: hidden }
 }
 .introduced .outline {
   transform: translate3d(var(--distance), calc(-1 * var(--distance)), 0);
-  animation: fan 1.15s cubic-bezier(.25, .1, .25, 1) .95s backwards;
+  animation: fan 1.15s cubic-bezier(.25, .1, .25, 1) 1.7s backwards;
 }
 @keyframes fan {
-  from { transform: translate3d(0, 0, 0) }
+  from { transform: translate3d(0, 0, 0); visibility: hidden }
 }
 .frame { overflow: hidden }
 .scene { display: block; width: 100%; aspect-ratio: 480 / 250 }
