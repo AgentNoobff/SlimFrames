@@ -197,23 +197,46 @@ kbd {
 }
 .introduced .frame, .introduced .outline { visibility: visible }
 
+.frame {
+  position: relative;
+  container-type: inline-size;
+  overflow: hidden;
+  border: 0;
+  padding: 1.5px;
+}
+.frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid var(--ink);
+  border-radius: inherit;
+  pointer-events: none;
+}
+.sky { position: relative }
+/* In the 480 × 250 scene, the sun starts at (303, 88) with a radius of 39. */
+.sky::before {
+  content: "";
+  position: absolute;
+  left: 63.125%;
+  top: 35.2%;
+  width: 16.25%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  transform: var(--orbit, none);
+  border-radius: 50%;
+  background: var(--accent);
+}
+.scene { position: relative; display: block; width: 100%; aspect-ratio: 480 / 250 }
 @media (prefers-reduced-motion: no-preference) {
-  /* Center the dot on the player, excluding the space reserved for the stack. */
-  .introduced::before {
-    content: "";
-    position: absolute;
-    inset: var(--depth) var(--depth) 0 0;
-    margin: auto;
-    box-sizing: border-box;
-    width: calc(100% - var(--depth));
-    height: calc(100% - var(--depth));
-    background: var(--paper);
-    border: 1.5px solid var(--ink);
-    border-radius: 9px;
-    z-index: -1;
-    animation: bounce .92s backwards, expand .48s cubic-bezier(.7, 0, .12, 1) .92s backwards;
+  .opening .sky::before {
+    animation: bounce .92s backwards, sunrise .72s cubic-bezier(.36, 0, .18, 1) .97s backwards;
   }
-  .introduced .frame { animation: reveal .55s ease-out 1.4s backwards }
+  .opening .frame::after { animation: expand .57s cubic-bezier(.42, 0, .15, 1) .92s backwards }
+  .opening .scene, .opening .transport { animation: reveal .64s ease-out 1.28s backwards }
+  .opening .outline { animation: fan 1.15s cubic-bezier(.25, .1, .25, 1) 1.7s backwards }
+  .opening.suspended *, .opening.suspended *::before, .opening.suspended *::after {
+    animation-play-state: paused;
+  }
 }
 @keyframes bounce {
   0% { opacity: 0; transform: translateY(-84px) scale(.45); animation-timing-function: ease-out }
@@ -225,28 +248,28 @@ kbd {
   95% { transform: translateY(2px) scale(1.14, .86) }
   100% { transform: none }
 }
+@keyframes sunrise {
+  from { left: 50%; top: 60%; width: 22px }
+}
 @keyframes expand {
+  /* The bounce lands at 60% of the scene height, or 150/480 of its width. */
   from {
-    width: 22px;
-    height: 22px;
+    visibility: hidden;
+    inset: calc(31.25cqw - 9.5px) calc(50% - 11px) calc(100% - 31.25cqw - 12.5px);
     border-radius: 50%;
-    background: var(--accent);
     border-color: var(--accent);
   }
-  42% { background: var(--paper); border-color: var(--ink) }
+  65% { border-color: var(--ink) }
 }
 @keyframes reveal {
   from { opacity: 0; visibility: hidden }
 }
 .introduced .outline {
   transform: translate3d(var(--distance), calc(-1 * var(--distance)), 0);
-  animation: fan 1.15s cubic-bezier(.25, .1, .25, 1) 1.7s backwards;
 }
 @keyframes fan {
   from { transform: translate3d(0, 0, 0); visibility: hidden }
 }
-.frame { overflow: hidden }
-.scene { display: block; width: 100%; aspect-ratio: 480 / 250 }
 .transport {
   border-top: 1px solid var(--rule);
   display: flex;
@@ -259,26 +282,34 @@ kbd {
 .play:not(.playing) .pause, .playing .start { display: none }
 .clock { font: 12px var(--mono); white-space: nowrap; color: var(--muted) }
 #time { color: var(--ink) }
+@property --progress {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
 input[type="range"] {
   margin: 0;
   flex: 1;
   min-width: 0;
   height: 44px;
   appearance: none;
-  background: linear-gradient(to right, var(--accent) var(--progress, 0%), var(--rule) 0) center / 100% 2px no-repeat;
+  /* The visual thumb eases back across the seam while the input keeps the true time. */
+  background:
+    radial-gradient(circle closest-side, var(--accent) 91%, transparent 100%) var(--progress) center / 11px 11px no-repeat,
+    linear-gradient(to right, var(--accent) var(--progress), var(--rule) 0) center / 100% 2px no-repeat;
   cursor: pointer;
 }
 input::-webkit-slider-thumb {
   appearance: none;
   width: 11px;
   height: 11px;
-  background: var(--accent);
+  background: transparent;
   border-radius: 50%;
 }
 input::-moz-range-thumb {
   width: 11px;
   height: 11px;
-  background: var(--accent);
+  background: transparent;
   border: 0;
   border-radius: 50%;
 }

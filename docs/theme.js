@@ -33,6 +33,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   })
   matchMedia("(min-width: 601px)").addEventListener("change", () => setMenu(false))
+  window.addEventListener("pageshow", event => {
+    if (!event.persisted) return
+    setMenu(false)
+    try { chosenTheme = localStorage.getItem("slimframes-theme") } catch {}
+    setTheme()
+  })
 
   setTheme()
   preference.addEventListener("change", setTheme)
