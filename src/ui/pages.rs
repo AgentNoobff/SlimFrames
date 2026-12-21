@@ -1186,7 +1186,7 @@ fn draw_setting_item(
         SettingItem::GamePriority => draw_toggle_card(
             r, p, x, y, w,
             "Game Priority",
-            "Lowers capture priority and skips replay frames under load to keep games smooth.",
+            "Keeps normal capture priority and buffers brief slowdowns to protect replay smoothness.",
             v.config.game_priority, unlocked, UiAction::ToggleGamePriority, v.hovered_id, v.toggle_anim, hits, next_id,
         ),
         SettingItem::Hotkeys => {

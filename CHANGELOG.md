@@ -2,6 +2,14 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+
+- Removed automatic frame rate halving and kept capture and GPU threads at normal priority in Game Priority mode to stop heavy frame skipping.
+- Buffered up to eight pending frames in variable-rate recording before dropping stale images, and tightened encoder polling from 5 ms to 2 ms.
+- Adjusted desktop duplication to release frames before sleeping, wait up to 2 ms on acquisition, and preserve pacing phase across brief overruns.
+
 ## [0.5.0] - 2026-12-21
 
 ### Changed

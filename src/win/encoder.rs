@@ -347,7 +347,9 @@ impl Inner {
         let mut queue = self.queue.lock().unwrap();
         // Keep the large surface pool for hardware references. Only supersede
         // unsubmitted frames, never a surface owned by a codec or keepalive.
-        if self.game_priority && !self.cfr && queue.frames.len() >= 2 {
+        // Absorb short driver stalls without immediately discarding images.
+        // Leave at least 16 surfaces for codec references and keepalive.
+        if self.game_priority && !self.cfr && queue.frames.len() >= 8 {
             queue.frames.pop_front();
             self.lagged.fetch_add(1, Ordering::Relaxed);
         }
@@ -932,10 +934,6 @@ impl Encoder {
         }
     }
 
-    pub fn backlogged(&self) -> bool {
-        self.inner.game_priority && self.inner.queue.lock().unwrap().frames.len() >= 2
-    }
-
     pub fn stats(&self) -> (u64, u64) {
         (self.inner.encoded.load(Ordering::Relaxed), self.inner.lagged.load(Ordering::Relaxed))
     }
@@ -1389,7 +1387,7 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
         keepalive_deadline.saturating_duration_since(now)
     } else {
         // Drain HaveOutput events promptly while surfaces are in flight.
-        keepalive_deadline.saturating_duration_since(now).min(Duration::from_millis(if inner.game_priority { 5 } else { 2 }))
+        keepalive_deadline.saturating_duration_since(now).min(Duration::from_millis(2))
     };
     let (mut queue, result) = inner.queued.wait_timeout(queue, wait).unwrap();
     if let Some((pts, slot)) = queue.take() {

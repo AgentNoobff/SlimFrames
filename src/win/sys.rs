@@ -256,13 +256,13 @@ pub fn boost_daemon_process(game_priority: bool) {
     }
 }
 
-/// Sets DXGI GPU thread priority on `device` (`-1` in game-first mode, `7 -> 2 -> 1` otherwise).
+/// Sets DXGI GPU thread priority on `device` (`0` in game-first mode, `7 -> 2 -> 1` otherwise).
 pub fn boost_gpu_device(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device, game_priority: bool) {
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::core::Interface;
     if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
         if game_priority {
-            let _ = unsafe { dxgi.SetGPUThreadPriority(-1) };
+            let _ = unsafe { dxgi.SetGPUThreadPriority(0) };
         } else {
             for prio in [7, 2, 1] {
                 if unsafe { dxgi.SetGPUThreadPriority(prio) }.is_ok() {
@@ -291,11 +291,9 @@ impl Drop for MmThreadGuard {
 }
 
 /// Raises the calling capture/encoding thread via MMCSS ("Capture") and thread priority
-/// when `game_priority` is `false`. Dedicated game-first workers yield to normal-priority game threads.
+/// when `game_priority` is `false`. Keep normal priority in game-first mode to avoid capture starvation.
 pub fn boost_capture_thread(game_priority: bool) -> MmThreadGuard {
     if game_priority {
-        use windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         return MmThreadGuard(None);
     }
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};

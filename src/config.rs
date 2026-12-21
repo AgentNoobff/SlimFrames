@@ -864,7 +864,7 @@ Example C - Smaller replay and recording files
   Default            true
 
 "game_priority"
-  What it does       Lowers capture worker and GPU device priority and skips stale frames under load.
+  What it does       Keeps normal capture priority and absorbs short stalls without reducing the target frame rate.
   Impact             Leave true for smoother game FPS. Turn false only if recordings drop frames on a busy PC.
   Options            true or false
   Default            true

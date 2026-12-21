@@ -458,36 +458,8 @@ fn transfer_height(rec: &Option<RecordConfig>) -> u32 {
     rec.as_ref().filter(|r| r.region.is_none()).and_then(|r| r.resolution.height_limit()).unwrap_or(0)
 }
 
-#[derive(Default)]
-struct FrameBudget {
-    misses: u32,
-    clean: u32,
-    reduced: bool,
-    next: Option<Instant>,
-}
-
-impl FrameBudget {
-    fn observe(&mut self, slow: bool, now: Instant, fps: u32) {
-        if slow {
-            self.clean = 0;
-            self.misses = self.misses.saturating_add(1).min(3);
-            if self.misses >= 3 { self.reduced = true; }
-        } else {
-            self.clean = self.clean.saturating_add(1);
-            self.misses = self.misses.saturating_sub(1);
-            if self.clean >= fps.max(1) { self.reduced = false; self.misses = 0; }
-        }
-        self.next = self.reduced.then(|| now + Duration::from_secs_f64(1.7 / fps.max(1) as f64));
-    }
-
-    fn divisor(&self) -> u32 {
-        if self.reduced { 2 } else { 1 }
-    }
-}
-
 struct Sink {
     flags: Flags,
-    budget: FrameBudget,
     region: Option<(u32, u32)>,
     canvas_base: Option<Size>,
     display_luid: Option<windows::Win32::Foundation::LUID>,
@@ -504,7 +476,7 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _control: InternalCaptureControl) -> Result<(), Self::Error> {
-        self.0.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), None, false).map(|_| ())
+        self.0.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), None, false)
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
@@ -980,7 +952,6 @@ fn run_window_hook_loop(
         }
         let events = [conn.frame_event()];
         let _ = unsafe { MsgWaitForMultipleObjectsEx(Some(&events), 32, QS_ALLINPUT, MWMO_ALERTABLE) };
-        conn.set_rate_divisor(handler.lock().0.budget.divisor());
         if let Err(e) = conn.poll(device, context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q, pts| {
             last_frame = Instant::now();
             handler
@@ -1105,7 +1076,6 @@ impl MonitorHookCapture {
                                         discovery.invalidate();
                                         break;
                                     }
-                                    conn.set_rate_divisor(handler.lock().0.budget.divisor());
                                     if let Err(e) = conn.poll(&device, &context, cursor, |active_dev, active_ctx, tex, size, cur, flip_y, q, pts| {
                                         last_frame = Instant::now();
                                         handler
@@ -1209,15 +1179,15 @@ impl Drop for MonitorHookCapture {
 impl Sink {
     fn new(flags: Flags, canvas_base: Option<Size>) -> Self {
         let display_luid = flags.display_luid;
-        Self { flags, budget: FrameBudget::default(), region: None, canvas_base, display_luid }
+        Self { flags, region: None, canvas_base, display_luid }
     }
 
     /// Forwards a captured D3D11 frame texture directly to the hardware encoder.
-    fn frame(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, cursor: Option<CursorSample>, paced: bool) -> Result<u32, BoxError> {
+    fn frame(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, cursor: Option<CursorSample>, paced: bool) -> Result<(), BoxError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let _ = self.frame_with_query(device, context, texture, (desc.Width, desc.Height), cursor, false, None, 0, paced)?;
-        Ok(self.budget.divisor())
+        Ok(())
     }
 
     fn frame_with_query(
@@ -1295,19 +1265,11 @@ impl Sink {
             }
             if let Some(enc) = shared.encoder.read().unwrap().as_ref() {
                 let now = Instant::now();
-                let adaptive = self.flags.game_priority && !self.flags.cfr && self.flags.fps >= 24;
-                if adaptive && !paced && self.budget.next.is_some_and(|next| now < next) {
-                    return Ok(false);
-                }
                 let age = if source_ns != 0 { hook::capture_age(source_ns) } else { Duration::ZERO };
                 let accepted = enc.push_frame(texture, full, self.region, cursor, flip_y, done_query, age, paced);
                 if let Some(timing) = &shared.timing {
                     Timing::add(&timing.conversion, now.elapsed());
                     if source_ns != 0 { Timing::add(&timing.arrival_age, age); }
-                }
-                if adaptive {
-                    let interval = Duration::from_secs_f64(1.0 / self.flags.fps as f64);
-                    self.budget.observe(enc.backlogged() || now.elapsed() + age > interval, now, self.flags.fps);
                 }
                 return Ok(accepted);
             }
@@ -1467,24 +1429,6 @@ fn update_interval(fps: u32) -> MinimumUpdateIntervalSettings {
 fn min_interval_supported() -> bool {
     super::sys::init_com();
     GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false)
-}
-
-#[cfg(test)]
-mod pacing_tests {
-    use super::*;
-
-    #[test]
-    fn isolated_spike_does_not_throttle_and_sustained_pressure_recovers() {
-        let mut budget = FrameBudget::default();
-        let now = Instant::now();
-        budget.observe(true, now, 60);
-        budget.observe(false, now, 60);
-        assert_eq!(budget.divisor(), 1);
-        for _ in 0..3 { budget.observe(true, now, 60); }
-        assert_eq!(budget.divisor(), 2);
-        for _ in 0..60 { budget.observe(false, now, 60); }
-        assert_eq!(budget.divisor(), 1);
-    }
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ use crate::config::{EncoderBackend, GpuPreference, VideoCodec};
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Callback receiving the D3D11 device, immediate context, frame texture, and optional cursor.
-pub type OnFrame = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, Option<CursorSample>) -> Result<u32, BoxError> + Send>;
+pub type OnFrame = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D, Option<CursorSample>) -> Result<(), BoxError> + Send>;
 
 /// A running duplication of one monitor, on its own thread.
 pub struct Duplication {
@@ -392,15 +392,14 @@ fn run(
     let mut invalid_calls = 0;
     let mut timeouts = 0u32;
     let mut cursor_drawn = false;
-    // Retain ownership during pacing so Windows can coalesce desktop updates.
-    // The guard also releases on errors, stop and source changes.
-    struct OwnedFrame(IDXGIOutputDuplication);
-    impl Drop for OwnedFrame {
+    // At display cadence, release before sleeping so the compositor can
+    // produce the next desktop image while the capture thread is asleep.
+    struct OwnedFrame<'a>(&'a IDXGIOutputDuplication);
+    impl Drop for OwnedFrame<'_> {
         fn drop(&mut self) {
             let _ = unsafe { self.0.ReleaseFrame() };
         }
     }
-    let mut owned: Option<OwnedFrame> = None;
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         if sleep_until > now {
@@ -426,15 +425,10 @@ fn run(
         };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
-        // Acquire without blocking so the frame producer and encoder on the same device do not stall
-        // waiting on the DXGI lock across hundreds of milliseconds.
-        drop(owned.take());
-        match unsafe { dup.AcquireNextFrame(0, &mut info, &mut resource) } {
-            Ok(()) => {
-                owned = Some(OwnedFrame(dup.clone()));
-                timeouts = 0;
-            }
-            // Retry briefly on a narrow miss before backing off to `interval` when idle.
+        // A bounded wait covers small vblank phase errors. A long wait can
+        // starve the encoder sharing this D3D device.
+        match unsafe { dup.AcquireNextFrame(2, &mut info, &mut resource) } {
+            Ok(()) => timeouts = 0,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 timeouts = timeouts.saturating_add(1);
                 if timeouts <= 4 {
@@ -455,6 +449,7 @@ fn run(
             }
             Err(e) => return Err(e.to_string()),
         }
+        let frame = OwnedFrame(dup);
         let acquired = Instant::now();
         invalid_calls = 0;
         // Re-check after acquiring in case the window stopped filling the monitor.
@@ -485,11 +480,14 @@ fn run(
             }),
             None => Err("no picture".into()),
         };
-        let step = interval * frame_result.map_err(|e| e.to_string())?.max(1);
-        next += step;
+        drop(frame);
+        frame_result.map_err(|e| e.to_string())?;
+        next += interval;
         if next <= acquired {
             // Never follow a missed deadline with a burst of stale frames.
-            next = acquired + step;
+            // Preserve phase across small overruns rather than losing a full frame.
+            next += interval;
+            if next <= acquired { next = acquired + interval; }
         }
         sleep_until = next;
     }
@@ -563,7 +561,7 @@ mod tests {
                 unsafe { texture.GetDesc(&mut desc) };
                 *size.lock().unwrap() = (desc.Width, desc.Height);
                 frames.fetch_add(1, Ordering::Relaxed);
-                Ok(1)
+                Ok(())
             }
         });
         let ended = Arc::new(AtomicBool::new(false));

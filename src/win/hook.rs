@@ -1038,7 +1038,6 @@ pub struct HookConnection {
     shared_textures: [Option<ID3D11Texture2D>; RING_SLOTS],
     shm: Option<SharedMem>,
     upload_tex: [Option<ID3D11Texture2D>; RING_SLOTS],
-    interval_ns: u64,
     queries: [Option<ID3D11Query>; RING_SLOTS],
     in_flight: [Option<Instant>; RING_SLOTS],
     capture_luid: LUID,
@@ -1126,7 +1125,6 @@ impl HookConnection {
             shared_textures: Default::default(),
             shm: None,
             upload_tex: Default::default(),
-            interval_ns: hook_ipc::frame_interval_ns(fps),
             queries,
             in_flight: [None; RING_SLOTS],
             capture_luid,
@@ -1173,13 +1171,6 @@ impl HookConnection {
 
     pub fn set_active(&self, active: bool) {
         self.ctrl().active.store(u32::from(active), Ordering::Release);
-    }
-
-    pub fn set_rate_divisor(&self, divisor: u32) {
-        let ns = self.interval_ns * u64::from(divisor);
-        if self.ctrl().interval_ns.load(Ordering::Relaxed) != ns {
-            self.ctrl().interval_ns.store(ns, Ordering::Release);
-        }
     }
 
     pub fn set_backend(&self, backend: GlBackend) {
