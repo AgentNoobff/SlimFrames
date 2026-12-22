@@ -13,9 +13,9 @@ use super::widgets::{
 };
 use crate::config::{
     AudioTracks, Config, EncoderBackend, EncoderPreset, GameCaptureMode, GpuPreference,
-    OpenGlCaptureMode, Quality, Resolution, SourceTarget, VideoCodec,
+    OpenGlCaptureMode, Quality, Resolution, Sound, SourceTarget, VideoCodec,
 };
-use crate::platform::audio::AudioDeviceInfo;
+use crate::platform::audio::{self, AudioDeviceInfo};
 use crate::platform::capture::{MonitorInfo, WindowInfo};
 use crate::platform::encoder::EncoderProbeReport;
 use crate::platform::hook::DetectedGamesReport;
@@ -57,6 +57,7 @@ pub enum SettingItem {
     OpenGlMode,
     GamePriority,
     Hotkeys,
+    HotkeySounds,
 }
 
 impl SettingItem {
@@ -85,7 +86,7 @@ impl SettingItem {
             | Self::GameCaptureApps
             | Self::OpenGlMode
             | Self::GamePriority => NavTab::GameCapture,
-            Self::Hotkeys => NavTab::Hotkeys,
+            Self::Hotkeys | Self::HotkeySounds => NavTab::Hotkeys,
         }
     }
 
@@ -120,6 +121,7 @@ impl SettingItem {
             Self::OpenGlMode => "opengl transfer fast gpu compatible pbo interop opengl_capture_mode",
             Self::GamePriority => "game priority cpu gpu scheduling preemption game_priority",
             Self::Hotkeys => "hotkeys shortcuts keybinds save_replay record pause replay",
+            Self::HotkeySounds => "hotkey sounds volume mute audio preview custom mp4 replay saved buffer recording started stopped",
         }
     }
 }
@@ -162,7 +164,7 @@ const GAME_CAPTURE_ITEMS: [SettingItem; 5] = [
     SettingItem::OpenGlMode,
     SettingItem::GamePriority,
 ];
-const HOTKEYS_ITEMS: [SettingItem; 1] = [SettingItem::Hotkeys];
+const HOTKEYS_ITEMS: [SettingItem; 2] = [SettingItem::Hotkeys, SettingItem::HotkeySounds];
 
 pub fn items_for_tab(tab: NavTab) -> &'static [SettingItem] {
     match tab {
@@ -237,6 +239,7 @@ pub struct PageView<'a> {
 pub struct LayoutResult {
     pub hits: Vec<HitBox>,
     pub max_scroll_y: f32,
+    pub viewport_height: f32,
     pub scroll_track: Option<D2D_RECT_F>,
     pub dropdown_rect: Option<D2D_RECT_F>,
     pub focused_text_rect: Option<(TextKey, D2D_RECT_F, f32)>,
@@ -305,13 +308,13 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
         let selected = !searching && view.active_tab == tab;
         let hovered = view.hovered_id == Some(id);
         if selected {
-            r.fill_round(item_rect, 6.0, p.accent_soft);
-            r.fill_round(rect(item_rect.left + 2.0, item_rect.top + 8.0, 3.0, 18.0), 1.5, p.accent);
+            r.fill_round(item_rect, 6.0, p.selection);
+            r.fill_round(rect(item_rect.left + 2.0, item_rect.top + 8.0, 3.0, 18.0), 1.5, p.focus);
         } else if hovered {
             r.fill_round(item_rect, 6.0, with_alpha(p.control_hover, 0.65));
         }
 
-        let icon_fg = if selected { p.accent } else { p.text_secondary };
+        let icon_fg = if selected { p.focus } else { p.text_secondary };
         let text_fg = if selected { p.text_primary } else { p.text_secondary };
         draw_icon(
             &r.ctx,
@@ -392,7 +395,7 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
             msg,
             TextKind::Small,
             rect(banner_r.left + 12.0, banner_r.top, content_w - 24.0, 30.0),
-            if *is_err { p.danger } else { p.accent },
+            if *is_err { p.danger } else { p.accent_text },
             true,
         );
         clip_top += 38.0;
@@ -425,7 +428,7 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
                     item.tab().label(),
                     TextKind::Small,
                     rect(content_x + 2.0, y, content_w, 18.0),
-                    p.accent,
+                    p.accent_text,
                     true,
                 );
                 y += 20.0;
@@ -483,6 +486,7 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
     LayoutResult {
         hits,
         max_scroll_y,
+        viewport_height: view_h,
         scroll_track,
         dropdown_rect,
         focused_text_rect,
@@ -913,7 +917,7 @@ fn draw_setting_item(
                     let t = (qp.saturating_sub(1)) as f32 / 50.0;
                     draw_slider(r, p, track, t, v.hovered_id == Some(sid), v.active_slider == Some(SliderId::Cqp), unlocked);
                     hits.push(HitBox { id: sid, rect: inset(track, -4.0, -4.0), action: UiAction::StartSlider(SliderId::Cqp, track), cursor: CursorKind::Hand, enabled: unlocked });
-                    r.draw_text(&format!("QP {qp}"), TextKind::SmallRight, rect(card.right - 64.0, row_y, 48.0, 26.0), p.accent, true);
+                    r.draw_text(&format!("QP {qp}"), TextKind::SmallRight, rect(card.right - 64.0, row_y, 48.0, 26.0), p.accent_text, true);
                 }
                 Quality::BitrateKbps(_) => {
                     let row_y = card.bottom - 40.0;
@@ -954,7 +958,13 @@ fn draw_setting_item(
         SettingItem::SystemAudio => draw_audio_device_card(
             r, p, x, y, w,
             "Desktop Audio",
-            "Records speaker and game sound via WASAPI loopback.",
+            if v.config.system_device.is_some() {
+                "Single-device capture mutes hotkey sounds."
+            } else if audio::sounds_suppressed() {
+                "Using Windows Default. Process exclusion is unavailable."
+            } else {
+                "Records all playback devices except audio from SlimFrames."
+            },
             v.config.system_audio,
             v.config.system_device.as_deref(),
             &v.playback_devices,
@@ -1130,7 +1140,7 @@ fn draw_setting_item(
                     &safe_msg,
                     TextKind::Small,
                     rect(nr.left + 10.0, nr.top + 8.0, notice_text_w, sh + 2.0),
-                    if has_unsafe { p.text_primary } else { p.accent },
+                    if has_unsafe { p.text_primary } else { p.accent_text },
                     false,
                 );
                 if let Some(u) = unsafe_msg {
@@ -1219,7 +1229,7 @@ fn draw_setting_item(
                 r.fill_round(key_r, 6.0, bg);
                 r.stroke_round(key_r, 6.0, border, if capturing { 1.4 } else { 1.0 });
                 let label = if capturing { "Press keys..." } else { val.unwrap_or("Unassigned") };
-                let fg = if capturing { p.accent } else if has_key { p.text_primary } else { p.text_muted };
+                let fg = if capturing { p.accent_text } else if has_key { p.text_primary } else { p.text_muted };
                 r.draw_text(label, TextKind::Mono, key_r, fg, true);
                 hits.push(HitBox { id: kid, rect: key_r, action: UiAction::StartHotkeyCapture(slot), cursor: CursorKind::Hand, enabled: true });
 
@@ -1230,6 +1240,57 @@ fn draw_setting_item(
             draw_button(r, p, rst_r, "Reset Defaults", ButtonStyle::Secondary, v.hovered_id == Some(rid), true, None);
             hits.push(HitBox { id: rid, rect: rst_r, action: UiAction::ResetDefaultHotkeys, cursor: CursorKind::Hand, enabled: true });
             cy + 34.0 - y
+        }
+        SettingItem::HotkeySounds => {
+            let sounds = &v.config.sounds;
+            let card = rect(x, y, w, 64.0);
+            draw_card_frame(r, p, card, false, false);
+            r.draw_text("Hotkey sounds", TextKind::Label, rect(x + 16.0, y + 10.0, 132.0, 22.0), p.text_primary, true);
+            let track = rect(x + 152.0, y + 9.0, w - 218.0, 22.0);
+            let id = alloc_id(next_id);
+            let slider = SliderId::SoundVolume;
+            draw_slider(r, p, track, f32::from(sounds.volume) / 100.0, v.hovered_id == Some(id), v.active_slider == Some(slider), true);
+            hits.push(HitBox { id, rect: inset(track, -4.0, -4.0), action: UiAction::StartSlider(slider, track), cursor: CursorKind::Hand, enabled: true });
+            let volume = if sounds.volume == 0 { "Muted".to_owned() } else { format!("{}%", sounds.volume) };
+            r.draw_text(&volume, TextKind::SmallRight, rect(card.right - 60.0, y + 8.0, 44.0, 24.0), p.accent_text, true);
+            let suppressed = audio::sounds_suppressed();
+            let hint = if suppressed {
+                "Sounds are muted during single-device capture."
+            } else {
+                "Choose an MP4, M4A, MP3 or WAV. Plays up to 5 seconds."
+            };
+            r.draw_text(hint, TextKind::Desc,
+                rect(x + 16.0, y + 35.0, w - 32.0, 23.0), p.text_secondary, true);
+
+            let mut cy = card.bottom + 8.0;
+            for (sound, label, default) in [
+                (Sound::ReplaySaved, "Replay saved", "UI Toast Notification"),
+                (Sound::RecordingStarted, "Recording started", "UI Pop-up Open"),
+                (Sound::RecordingStopped, "Recording stopped", "UI Pop-up Close"),
+                (Sound::BufferStarted, "Buffer started", "On"),
+                (Sound::BufferStopped, "Buffer stopped", "Off"),
+            ] {
+                let row = rect(x, cy, w, 54.0);
+                draw_card_frame(r, p, row, false, false);
+                let custom = sounds.custom.get(&sound);
+                let name = custom.and_then(|path| path.file_name()).and_then(|s| s.to_str()).unwrap_or(default);
+                r.draw_text(label, TextKind::Label, rect(x + 16.0, cy + 8.0, w - 248.0, 20.0), p.text_primary, true);
+                r.draw_text(name, TextKind::Small, rect(x + 16.0, cy + 27.0, w - 248.0, 18.0), p.text_secondary, true);
+                let mut left = row.right - 224.0;
+                for (text, width, action, enabled, style) in [
+                    ("Preview", 70.0, UiAction::PreviewSound(sound), sounds.volume > 0 && !suppressed, ButtonStyle::Secondary),
+                    ("Browse...", 76.0, UiAction::BrowseSound(sound), true, ButtonStyle::Secondary),
+                    ("Reset", 54.0, UiAction::ResetSound(sound), custom.is_some(), ButtonStyle::Subtle),
+                ] {
+                    let bounds = rect(left, cy + 12.0, width, 30.0);
+                    let id = alloc_id(next_id);
+                    draw_button(r, p, bounds, text, style, v.hovered_id == Some(id), enabled, None);
+                    hits.push(HitBox { id, rect: bounds, action, cursor: CursorKind::Hand, enabled });
+                    left += width + 6.0;
+                }
+                cy = row.bottom + 8.0;
+            }
+            cy - 8.0 - y
         }
     }
 }
@@ -1269,6 +1330,8 @@ fn draw_audio_device_card(
     let dd_w = (w - 246.0).clamp(150.0, 290.0);
     let dd_r = rect(card.left + 16.0, row_y, dd_w, 28.0);
     let dd_name = match selected_id {
+        None if dd == DropdownId::SystemAudioDevice => "All outputs".to_owned(),
+        Some(audio::FOLLOW_DEFAULT) if dd == DropdownId::SystemAudioDevice => "Windows Default".to_owned(),
         None => "Windows Default".to_owned(),
         Some(id) => devices
             .iter()
@@ -1287,7 +1350,7 @@ fn draw_audio_device_card(
     hits.push(HitBox { id: sid, rect: inset(track, -4.0, -4.0), action: UiAction::StartSlider(slider, track), cursor: CursorKind::Hand, enabled: ctrl_enabled });
 
     let pct = (volume * 100.0).round() as u32;
-    r.draw_text(&format!("{pct}%"), TextKind::SmallRight, rect(card.right - 60.0, row_y + 2.0, 44.0, 24.0), if ctrl_enabled { p.accent } else { p.text_muted }, true);
+    r.draw_text(&format!("{pct}%"), TextKind::SmallRight, rect(card.right - 60.0, row_y + 2.0, 44.0, 24.0), if ctrl_enabled { p.accent_text } else { p.text_muted }, true);
     h
 }
 
@@ -1383,7 +1446,10 @@ fn draw_dropdown_portal(
 ) -> D2D_RECT_F {
     let items: Vec<(String, bool)> = match dd {
         DropdownId::SystemAudioDevice => {
-            let mut list = vec![("Windows Default".to_owned(), v.config.system_device.is_none())];
+            let mut list = vec![
+                ("All outputs".to_owned(), v.config.system_device.is_none()),
+                ("Windows Default".to_owned(), v.config.system_device.as_deref() == Some(audio::FOLLOW_DEFAULT)),
+            ];
             for d in v.playback_devices {
                 list.push((d.name.clone(), v.config.system_device.as_deref() == Some(d.id.as_str())));
             }
@@ -1435,11 +1501,11 @@ fn draw_dropdown_portal(
         if hovered {
             r.fill_round(item_r, 5.0, p.control_hover);
         } else if active {
-            r.fill_round(item_r, 5.0, p.accent_soft);
+            r.fill_round(item_r, 5.0, p.selection);
         }
-        r.draw_text(&label, TextKind::Small, rect(item_r.left + 10.0, item_r.top, pop_w - 38.0, row_h), if active { p.accent } else { p.text_primary }, true);
+        r.draw_text(&label, TextKind::Small, rect(item_r.left + 10.0, item_r.top, pop_w - 38.0, row_h), if active { p.focus } else { p.text_primary }, true);
         if active {
-            draw_icon(&r.ctx, &r.brush, &r.stroke, IconKind::Check, rect(item_r.right - 22.0, item_r.top + 9.0, 12.0, 12.0), p.accent);
+            draw_icon(&r.ctx, &r.brush, &r.stroke, IconKind::Check, rect(item_r.right - 22.0, item_r.top + 9.0, 12.0, 12.0), p.focus);
         }
         let clickable = !(dd == DropdownId::AddRunningApp && label == "No open apps detected");
         hits.push(HitBox {

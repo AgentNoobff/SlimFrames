@@ -65,8 +65,10 @@ const ITEMS: [(&str, TrayCommand, bool); 29] = [
 #[derive(Clone, PartialEq, Eq)]
 pub struct TrayState {
     pub recording: bool,
+    pub recording_seconds: u64,
     pub paused: bool,
     pub replay: bool,
+    pub replay_seconds: u32,
     pub status_text: String,
     pub save_hotkey: Option<String>,
     pub record_hotkey: Option<String>,
@@ -337,15 +339,15 @@ impl Tray {
 
         self.sync_checks(&state);
 
-        let tooltip = format!("SlimFrames - {}", state.status_text);
-        let _ = self.icon.set_tooltip(Some(tooltip));
-        let icon = if state.recording {
-            &self.recording_icon
+        let (tooltip, icon) = if state.recording {
+            let s = state.recording_seconds;
+            (format!("SlimFrames - Recording ({:02}:{:02}:{:02})", s / 3600, s / 60 % 60, s % 60), &self.recording_icon)
         } else if state.replay {
-            &self.replay_icon
+            (format!("SlimFrames - Replay ({}s)", state.replay_seconds), &self.replay_icon)
         } else {
-            &self.idle_icon
+            ("SlimFrames - Idle".to_owned(), &self.idle_icon)
         };
+        let _ = self.icon.set_tooltip(Some(tooltip));
         let _ = self.icon.set_icon(Some(icon.clone()));
         self.shown = Some(state);
     }

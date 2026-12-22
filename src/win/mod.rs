@@ -13,4 +13,5 @@ pub mod http;
 mod mf;
 mod nvenc;
 mod qsv;
+mod sounds;
 pub mod sys;

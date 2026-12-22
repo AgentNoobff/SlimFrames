@@ -1,6 +1,7 @@
 //! Persistent user settings stored as JSON in %APPDATA%\slimframes\settings.json, or in a
 //! settings.json next to the executable when there is one (a portable copy).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -300,6 +301,29 @@ impl Default for Hotkeys {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sound {
+    ReplaySaved,
+    RecordingStarted,
+    RecordingStopped,
+    BufferStarted,
+    BufferStopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySounds {
+    pub volume: u8,
+    pub custom: BTreeMap<Sound, PathBuf>,
+}
+
+impl Default for HotkeySounds {
+    fn default() -> Self {
+        Self { volume: 70, custom: BTreeMap::new() }
+    }
+}
+
 /// How in-process game capture hooks are chosen during monitor and window capture.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -413,6 +437,7 @@ pub struct Config {
     /// Automatically download and install new GitHub releases on startup and while running.
     pub auto_update: bool,
     pub hotkeys: Hotkeys,
+    pub sounds: HotkeySounds,
     /// The last recording started, repaired at start-up if SlimFrames stopped while writing it.
     pub last_recording: Option<PathBuf>,
     #[serde(skip)]
@@ -455,6 +480,7 @@ impl Default for Config {
             toast_notifications: false,
             auto_update: true,
             hotkeys: Hotkeys::default(),
+            sounds: HotkeySounds::default(),
             last_recording: None,
             last_recording_on_disk: None,
         }
@@ -525,6 +551,7 @@ impl Config {
         self.replay_seconds = self.replay_seconds.clamp(5, 600);
         self.fps = self.fps.clamp(1, 240);
         self.keyframe_interval = self.keyframe_interval.clamp(1, 2);
+        self.sounds.volume = self.sounds.volume.min(100);
         match &mut self.quality {
             Quality::BitrateKbps(kbps) => *kbps = (*kbps).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
             Quality::Cqp(qp) => *qp = (*qp).clamp(MIN_CQP, MAX_CQP),
@@ -692,7 +719,7 @@ SLIMFRAMES SETTINGS GUIDE
 
 HOW TO EDIT SETTINGS
 --------------------
-1. Right-click the SlimFrames tray icon and choose Settings... to adjust options visually.
+1. Run SlimFrames to open Settings. Closing Settings keeps SlimFrames running in the tray.
 2. Or edit settings.json directly in your SlimFrames config folder alongside this guide.
 3. Click Reload Settings in the tray menu after editing settings.json manually.
 
@@ -884,7 +911,9 @@ Example C - Smaller replay and recording files
   Default            1.0
 
 "system_device"
-  What it does       Specific Windows playback device ID to record, or null for the current default speakers.
+  What it does       null captures all outputs except SlimFrames where supported.
+                     Use "windows_default" to follow the default device, or specify a device ID.
+                     Single-device capture mutes hotkey sounds to keep them out of clips.
   Default            null
 
 "mic"
@@ -953,6 +982,12 @@ Example C - Smaller replay and recording files
     "record"         Default "Ctrl+Alt+R"
     "pause"          Default "Ctrl+Alt+P"
     "replay"         Default null
+
+"sounds"
+  "volume"           Hotkey sound volume from 0 (muted) to 100. Default 70.
+  "custom"           Map any of replay_saved, recording_started, recording_stopped,
+                     buffer_started, buffer_stopped to a file path. Missing entries use
+                     built-in sounds. The first five seconds of audio play at most.
 
 "last_recording"
   What it does       Tracked automatically by SlimFrames to repair interrupted H.264 recordings after a crash. Leave untouched.

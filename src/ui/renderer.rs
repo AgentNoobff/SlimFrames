@@ -1,16 +1,17 @@
 //! Direct3D 11, Direct2D DeviceContext, DirectWrite, and DirectComposition renderer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1CreateFactory, ID2D1Bitmap1,
     ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
@@ -25,24 +26,26 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain2,
 };
-use windows::core::{Interface, w};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::core::{Interface, Owned, w};
 use windows_numerics::Vector2;
 
 use super::theme::rgb;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
     Title,
     Nav,
@@ -86,20 +89,29 @@ impl TextFormats {
     }
 }
 
+// Key by format and DIP bounds so moving a row reuses the shaped glyphs.
+#[derive(Default)]
+struct LayoutCache {
+    entries: HashMap<(TextKind, u32, u32), HashMap<String, IDWriteTextLayout>>,
+    count: usize,
+}
+
 pub struct Renderer {
     _d3d_device: ID3D11Device,
     _d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     pub ctx: ID2D1DeviceContext,
-    dcomp: IDCompositionDevice,
+    _dcomp: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
-    swap_chain: IDXGISwapChain1,
+    pub frame_ready: Owned<HANDLE>,
+    swap_chain: IDXGISwapChain2,
     target: Option<ID2D1Bitmap1>,
     pub brush: ID2D1SolidColorBrush,
     pub stroke: ID2D1StrokeStyle,
-    pub dwrite: IDWriteFactory,
-    pub formats: TextFormats,
+    dwrite: IDWriteFactory,
+    formats: TextFormats,
+    layouts: RefCell<LayoutCache>,
     icons: HashMap<isize, Option<ID2D1Bitmap1>>,
     pub size_px: (u32, u32),
     pub dpi: f32,
@@ -125,10 +137,17 @@ impl Renderer {
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
-        let swap_chain = unsafe { factory2.CreateSwapChainForComposition(&d3d_device, &desc, None)? };
+        let swap_chain: IDXGISwapChain2 = unsafe {
+            factory2.CreateSwapChainForComposition(&d3d_device, &desc, None)?.cast()?
+        };
+        unsafe { swap_chain.SetMaximumFrameLatency(1)? };
+        let frame_ready = unsafe { Owned::new(swap_chain.GetFrameLatencyWaitableObject()) };
+        if frame_ready.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
 
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device)? };
         let dcomp_target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true)? };
@@ -160,7 +179,8 @@ impl Renderer {
             _d2d_factory: d2d_factory,
             _d2d_device: d2d_device,
             ctx,
-            dcomp,
+            _dcomp: dcomp,
+            frame_ready,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
             swap_chain,
@@ -169,12 +189,24 @@ impl Renderer {
             stroke,
             dwrite,
             formats,
+            layouts: RefCell::default(),
             icons: HashMap::new(),
             size_px: (width_px.max(1), height_px.max(1)),
             dpi: dpi.max(96.0),
         };
         renderer.bind_backbuffer()?;
+        renderer.update_text_rendering(hwnd);
         Ok(renderer)
+    }
+
+    pub fn update_text_rendering(&self, hwnd: HWND) {
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if let Ok(params) = self.dwrite.CreateMonitorRenderingParams(monitor) {
+                self.ctx.SetTextRenderingParams(&params);
+            }
+            self.ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        }
     }
 
     fn bind_backbuffer(&mut self) -> windows::core::Result<()> {
@@ -183,7 +215,7 @@ impl Renderer {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
                 dpiX: self.dpi,
                 dpiY: self.dpi,
@@ -203,11 +235,12 @@ impl Renderer {
         let h = height_px.max(1);
         self.dpi = dpi.max(96.0);
         if (w, h) != self.size_px {
+            *self.layouts.get_mut() = LayoutCache::default();
             unsafe { self.ctx.SetTarget(None) };
             self.target = None;
             unsafe {
                 self.swap_chain
-                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)?;
             }
             self.size_px = (w, h);
             self.bind_backbuffer()?;
@@ -232,8 +265,7 @@ impl Renderer {
     pub fn end(&self) -> windows::core::Result<()> {
         unsafe {
             self.ctx.EndDraw(None, None)?;
-            self.swap_chain.Present(0, Default::default()).ok()?;
-            self.dcomp.Commit()?;
+            self.swap_chain.Present(1, Default::default()).ok()?;
         }
         Ok(())
     }
@@ -292,26 +324,23 @@ impl Renderer {
         unsafe { self.ctx.PopAxisAlignedClip() };
     }
 
+    pub fn snap(&self, dip: f32) -> f32 {
+        let scale = self.dpi / 96.0;
+        (dip * scale).round() / scale
+    }
+
     pub fn draw_text(&self, text: &str, kind: TextKind, rect: D2D_RECT_F, color: D2D1_COLOR_F, clip: bool) {
-        if text.is_empty() {
+        if text.is_empty() || rect.bottom <= 0.0 || rect.top >= self.dip_size().1 {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let opts = if clip {
-            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        let height = if !clip && matches!(kind, TextKind::Label | TextKind::Desc) {
+            // Top-aligned labels can share the layout used to measure the card.
+            4096.0
         } else {
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+            rect.bottom - rect.top
         };
-        unsafe {
-            self.brush.SetColor(&color);
-            self.ctx.DrawText(
-                &wide,
-                self.formats.get(kind),
-                &rect,
-                &self.brush,
-                opts,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        if let Some(layout) = self.create_layout(text, kind, rect.right - rect.left, height) {
+            self.draw_layout(&layout, rect.left, rect.top, color, clip);
         }
     }
 
@@ -331,18 +360,38 @@ impl Renderer {
     }
 
     pub fn create_layout(&self, text: &str, kind: TextKind, max_w: f32, max_h: f32) -> Option<IDWriteTextLayout> {
+        let (w, h) = (max_w.max(1.0), max_h.max(1.0));
+        let key = (kind, w.to_bits(), h.to_bits());
+        let mut cache = self.layouts.borrow_mut();
+        if let Some(layout) = cache.entries.get(&key).and_then(|entries| entries.get(text)) {
+            return Some(layout.clone());
+        }
+
         let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe { self.dwrite.CreateTextLayout(&wide, self.formats.get(kind), max_w.max(1.0), max_h.max(1.0)) }.ok()
+        let layout = unsafe { self.dwrite.CreateTextLayout(&wide, self.formats.get(kind), w, h) }.ok()?;
+        if text.len() <= 1024 {
+            // Bound retained window titles, search terms and changing values.
+            if cache.count >= 384 {
+                *cache = LayoutCache::default();
+            }
+            cache.entries.entry(key).or_default().insert(text.to_owned(), layout.clone());
+            cache.count += 1;
+        }
+        Some(layout)
     }
 
-    pub fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: D2D1_COLOR_F) {
+    pub fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: D2D1_COLOR_F, clip: bool) {
+        let mut options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        if clip {
+            options |= D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        }
         unsafe {
             self.brush.SetColor(&color);
             self.ctx.DrawTextLayout(
-                Vector2 { X: x, Y: y },
+                Vector2 { X: self.snap(x), Y: self.snap(y) },
                 layout,
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                options,
             );
         }
     }

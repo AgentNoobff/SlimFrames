@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 
+use super::theme::{Palette, colorref};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY,
@@ -468,6 +469,7 @@ unsafe extern "system" fn region_wnd_proc(
 }
 
 fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
+    let palette = Palette::new(true);
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -484,7 +486,7 @@ fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
         // Outline valid target area subtly if target is a window smaller than monitor
         let tgt = st.target_local_rect();
         if tgt.left > 0 || tgt.top > 0 || tgt.right < w || tgt.bottom < h {
-            draw_gdi_rect(back_dc, tgt, rgb(0x4E, 0x62, 0x7A), 1);
+            draw_gdi_rect(back_dc, tgt, colorref(palette.text_muted), 1);
         }
 
         st.apply_btn = RECT::default();
@@ -500,7 +502,7 @@ fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
             if sw > 0 && sh > 0 {
                 SelectObject(src_dc, HGDIOBJ(st.snap.bright_bmp.0));
                 let _ = BitBlt(back_dc, l, t, sw, sh, Some(src_dc), l, t, SRCCOPY);
-                draw_gdi_rect(back_dc, RECT { left: l, top: t, right: r, bottom: b }, rgb(0x1F, 0xC7, 0xA9), st.px(2));
+                draw_gdi_rect(back_dc, RECT { left: l, top: t, right: r, bottom: b }, colorref(palette.accent), st.px(2));
 
                 // 8 handles
                 let hs = st.px(4);
@@ -508,7 +510,7 @@ fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
                 let my = (t + b) / 2;
                 for (hx, hy) in [(l, t), (mx, t), (r, t), (r, my), (r, b), (mx, b), (l, b), (l, my)] {
                     let hr = RECT { left: hx - hs, top: hy - hs, right: hx + hs, bottom: hy + hs };
-                    let brush = CreateSolidBrush(rgb(0x1F, 0xC7, 0xA9));
+                    let brush = CreateSolidBrush(colorref(palette.accent));
                     FillRect(back_dc, &hr, brush);
                     let _ = DeleteObject(brush.into());
                 }
@@ -530,14 +532,14 @@ fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
                         t + st.px(8)
                     };
                     let pill = RECT { left: px, top: py, right: px + pill_w, bottom: py + pill_h };
-                    draw_pill(back_dc, st.font, pill, &label, rgb(0x1B, 0x1F, 0x28), rgb(0xEE, 0xF1, 0xF6), st.px(6));
+                    draw_pill(back_dc, st.font, pill, &label, colorref(palette.window_bg), colorref(palette.text_primary), st.px(6));
 
                     let apply_r = RECT { left: pill.right + gap, top: py, right: pill.right + gap + btn_w, bottom: py + pill_h };
-                    draw_pill(back_dc, st.font, apply_r, "Apply", rgb(0x1F, 0xC7, 0xA9), rgb(0x09, 0x14, 0x12), st.px(6));
+                    draw_pill(back_dc, st.font, apply_r, "Apply", colorref(palette.accent), colorref(palette.accent_fg), st.px(6));
                     st.apply_btn = apply_r;
 
                     let cancel_r = RECT { left: apply_r.right + gap, top: py, right: apply_r.right + gap + btn_w, bottom: py + pill_h };
-                    draw_pill(back_dc, st.font, cancel_r, "Cancel", rgb(0x28, 0x2E, 0x3C), rgb(0xEE, 0xF1, 0xF6), st.px(6));
+                    draw_pill(back_dc, st.font, cancel_r, "Cancel", colorref(palette.control_bg), colorref(palette.text_primary), st.px(6));
                     st.cancel_btn = cancel_r;
                 }
             }
@@ -547,7 +549,7 @@ fn paint_region_overlay(hwnd: HWND, st: &mut RegionOverlayState) {
             let px = (w - pw) / 2;
             let py = st.px(24);
             let pill = RECT { left: px, top: py, right: px + pw, bottom: py + ph };
-            draw_pill(back_dc, st.font, pill, "Drag to select region  |  Esc to cancel", rgb(0x1B, 0x1F, 0x28), rgb(0xEE, 0xF1, 0xF6), st.px(8));
+            draw_pill(back_dc, st.font, pill, "Drag to select region  |  Esc to cancel", colorref(palette.window_bg), colorref(palette.text_primary), st.px(8));
         }
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(back_dc), 0, 0, SRCCOPY);
@@ -792,6 +794,7 @@ unsafe extern "system" fn picker_wnd_proc(
 }
 
 fn paint_window_picker(hwnd: HWND, st: &WindowPickerState) {
+    let palette = Palette::new(true);
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -814,21 +817,21 @@ fn paint_window_picker(hwnd: HWND, st: &WindowPickerState) {
             if r > l && b > top {
                 SelectObject(src_dc, HGDIOBJ(st.snap.bright_bmp.0));
                 let _ = BitBlt(back_dc, l, top, r - l, b - top, Some(src_dc), l, top, SRCCOPY);
-                draw_gdi_rect(back_dc, RECT { left: l, top, right: r, bottom: b }, rgb(0x1F, 0xC7, 0xA9), st.px(3));
+                draw_gdi_rect(back_dc, RECT { left: l, top, right: r, bottom: b }, colorref(palette.accent), st.px(3));
 
                 let pill_w = st.px(420).min((r - l).max(st.px(240)));
                 let pill_h = st.px(30);
                 let px = (l + st.px(10)).clamp(st.px(8), (w - pill_w - st.px(8)).max(st.px(8)));
                 let py = (top + st.px(10)).clamp(st.px(8), (h - pill_h - st.px(8)).max(st.px(8)));
                 let text = if t.exe.is_empty() { t.title.clone() } else { format!("{}  ({})", t.title, t.exe) };
-                draw_pill(back_dc, st.font, RECT { left: px, top: py, right: px + pill_w, bottom: py + pill_h }, &text, rgb(0x1B, 0x1F, 0x28), rgb(0xEE, 0xF1, 0xF6), st.px(6));
+                draw_pill(back_dc, st.font, RECT { left: px, top: py, right: px + pill_w, bottom: py + pill_h }, &text, colorref(palette.window_bg), colorref(palette.text_primary), st.px(6));
             }
         }
 
         let hint_w = st.px(340);
         let hint_h = st.px(32);
         let hint = RECT { left: (w - hint_w) / 2, top: st.px(20), right: (w + hint_w) / 2, bottom: st.px(20) + hint_h };
-        draw_pill(back_dc, st.font, hint, "Click any window to select  |  Esc to cancel", rgb(0x1B, 0x1F, 0x28), rgb(0xEE, 0xF1, 0xF6), st.px(8));
+        draw_pill(back_dc, st.font, hint, "Click any window to select  |  Esc to cancel", colorref(palette.window_bg), colorref(palette.text_primary), st.px(8));
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(back_dc), 0, 0, SRCCOPY);
         SelectObject(src_dc, old_src);
@@ -841,10 +844,6 @@ fn paint_window_picker(hwnd: HWND, st: &WindowPickerState) {
 
 fn point_in(r: RECT, x: i32, y: i32) -> bool {
     r.right > r.left && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
-
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
 unsafe fn draw_gdi_rect(dc: HDC, r: RECT, color: COLORREF, thickness: i32) {
@@ -862,7 +861,7 @@ unsafe fn draw_gdi_rect(dc: HDC, r: RECT, color: COLORREF, thickness: i32) {
 unsafe fn draw_pill(dc: HDC, font: HFONT, r: RECT, text: &str, bg: COLORREF, fg: COLORREF, radius: i32) {
     unsafe {
         let brush: HBRUSH = CreateSolidBrush(bg);
-        let pen: HPEN = CreatePen(PS_SOLID, 1, rgb(0x30, 0x38, 0x48));
+        let pen: HPEN = CreatePen(PS_SOLID, 1, colorref(Palette::new(true).divider));
         let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
         let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
         let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);

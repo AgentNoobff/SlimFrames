@@ -5,6 +5,7 @@
 *.jpg binary
 *.gif binary
 *.mp4 binary
+*.wav binary
 *.exe binary
 *.zip binary
 *.gz binary

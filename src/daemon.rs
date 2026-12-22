@@ -17,11 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW,
 };
-use windows::core::w;
 
 use crate::audio::{Input, InputKind, Mixer};
 use crate::capture::{RecordConfig, Session, SessionOptions, SourceId, resolve_source};
-use crate::config::{self, AudioTracks, Config, GameCaptureMode, Quality, VideoCodec};
+use crate::config::{self, AudioTracks, Config, GameCaptureMode, Quality, Sound, VideoCodec};
 use crate::hotkeys::{Binding, GlobalHotkeys};
 use crate::platform::encoder::{Encoder, PendingFile};
 use crate::platform::sys;
@@ -45,7 +44,7 @@ enum Action {
 }
 
 enum JobOutcome {
-    ReplaySaved(Result<PathBuf, String>),
+    ReplaySaved(Result<PathBuf, String>, bool),
     RecordingSaved(Result<PathBuf, String>),
 }
 
@@ -390,6 +389,7 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
         daemon.flash(&format!("Updated to SlimFrames {tag}"), true);
     }
 
+    daemon.open_or_focus_settings();
     if daemon.config.auto_replay {
         daemon.start_replay(false);
     }
@@ -711,7 +711,7 @@ impl Daemon {
         }
     }
 
-    fn current_status_text(&self) -> String {
+    fn current_status_text(&self, rec_secs: u64) -> String {
         let recording = self.is_recording();
         let replay = self.is_replaying();
         let paused = self.is_paused();
@@ -720,9 +720,6 @@ impl Daemon {
             _ => self.config.codec,
         };
         if let RecState::Active { session, .. } = &self.rec {
-            let outputs = session.shared.outputs.lock().unwrap();
-            let rec_secs = outputs.recorded().as_secs();
-            drop(outputs);
             let res = self.config.resolution.label();
             let fps = self.config.fps;
             let codec = active_codec.label();
@@ -788,12 +785,16 @@ impl Daemon {
 
     fn handle_action(&mut self, action: Action, via_hotkey: bool) {
         match action {
-            Action::SaveReplay => self.save_replay(),
+            Action::SaveReplay => self.save_replay(via_hotkey),
             Action::ToggleRecording => {
-                if self.is_recording() {
+                let recording = self.is_recording();
+                if recording {
                     self.stop_recording();
                 } else {
                     self.start_recording();
+                }
+                if via_hotkey && recording != self.is_recording() {
+                    self.config.sounds.play(if recording { Sound::RecordingStopped } else { Sound::RecordingStarted });
                 }
             }
             Action::TogglePause => {
@@ -807,10 +808,14 @@ impl Daemon {
                 }
             }
             Action::ToggleReplay => {
-                if self.is_replaying() {
+                let replaying = self.is_replaying();
+                if replaying {
                     self.stop_replay();
                 } else {
                     self.start_replay(true);
+                }
+                if via_hotkey && replaying != self.is_replaying() {
+                    self.config.sounds.play(if replaying { Sound::BufferStopped } else { Sound::BufferStarted });
                 }
             }
         }
@@ -921,7 +926,7 @@ impl Daemon {
         self.flash("Replay buffer stopped", false);
     }
 
-    fn save_replay(&mut self) {
+    fn save_replay(&mut self, via_hotkey: bool) {
         let RecState::Active { session, replay: true, .. } = &self.rec else {
             self.flash("Replay buffer is off", false);
             return;
@@ -941,7 +946,7 @@ impl Daemon {
             let result = std::fs::create_dir_all(path.parent().unwrap_or(&path))
                 .map_err(|e| e.to_string())
                 .and_then(|()| replay.save(path));
-            events.lock().unwrap().push(DaemonEvent::JobDone(JobOutcome::ReplaySaved(result)));
+            events.lock().unwrap().push(DaemonEvent::JobDone(JobOutcome::ReplaySaved(result, via_hotkey)));
             wake.wake();
         });
     }
@@ -1084,12 +1089,15 @@ impl Daemon {
 
     fn handle_job_done(&mut self, outcome: JobOutcome) {
         match outcome {
-            JobOutcome::ReplaySaved(Ok(path)) => {
+            JobOutcome::ReplaySaved(Ok(path), via_hotkey) => {
+                if via_hotkey {
+                    self.config.sounds.play(Sound::ReplaySaved);
+                }
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.flash(&format!("Saved {name}"), true);
                 self.toast(&format!("Replay saved: {}", path.display()));
             }
-            JobOutcome::ReplaySaved(Err(e)) => {
+            JobOutcome::ReplaySaved(Err(e), _) => {
                 self.flash(&format!("Replay save failed: {e}"), false);
             }
             JobOutcome::RecordingSaved(Ok(path)) => {
@@ -1577,7 +1585,11 @@ impl Daemon {
         let recording = self.is_recording();
         let replay = self.is_replaying();
         let paused = self.is_paused();
-        let status_text = self.current_status_text();
+        let recording_seconds = match &self.rec {
+            RecState::Active { session, recording: true, .. } => session.shared.outputs.lock().unwrap().recorded().as_secs(),
+            _ => 0,
+        };
+        let status_text = self.current_status_text(recording_seconds);
         let (update_label, update_enabled) = self.tray_update_item();
         let probe_report = crate::platform::encoder::current_probe_report(
             self.cached_monitor_handle,
@@ -1589,8 +1601,10 @@ impl Daemon {
 
         self.tray.update(TrayState {
             recording,
+            recording_seconds,
             paused,
             replay,
+            replay_seconds: self.config.replay_seconds,
             status_text,
             save_hotkey: self.config.hotkeys.save_replay.clone(),
             record_hotkey: self.config.hotkeys.record.clone(),
@@ -1743,7 +1757,7 @@ fn unused_name(dir: &Path, stem: &str, ext: &str, named: &mut HashSet<PathBuf>) 
 
 fn create_message_window() -> Result<HWND, String> {
     let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
-    let class = w!("SlimFramesDaemonWindow");
+    let class = sys::DAEMON_CLASS;
     let wc = WNDCLASSW {
         lpfnWndProc: Some(daemon_wnd_proc),
         hInstance: instance.into(),
@@ -1755,7 +1769,7 @@ fn create_message_window() -> Result<HWND, String> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            None,
+            &sys::instance_name(config::path()),
             WINDOW_STYLE(0),
             0, 0, 0, 0,
             Some(HWND_MESSAGE),

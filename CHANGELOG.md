@@ -2,6 +2,15 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.6.0] - 2026-12-23
+
+- Show elapsed recording time and the configured replay length in the tray tooltip.
+- Open Settings on launch and bring it forward when SlimFrames is already running.
+- Add five customizable hotkey sounds with volume, previews, and reset controls.
+- Capture all playback devices except SlimFrames by default. Single-device capture mutes the sounds.
+- Refresh the app and website colors and smooth scrolling in Settings.
+- Add a PowerShell diagnostic tool for recording stutter.
+
 ## [0.5.2] - 2026-12-22
 
 ### Fixed

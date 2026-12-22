@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -344,38 +344,18 @@ fn paint_notice(st: &NoticeState, hwnd: HWND) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
     let px = |pts: i32| pts * st.dpi / 96;
-    let rgb = |r: u8, g: u8, b: u8| COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
-
-    let (bg, border, text_pri, text_sec, accent, accent_hover, accent_fg, ctrl_bg, ctrl_hover, ctrl_border, danger) =
-        if st.dark {
-            (
-                rgb(0x18, 0x1C, 0x25),
-                rgb(0x1F, 0xC7, 0xA9),
-                rgb(0xF2, 0xF4, 0xF8),
-                rgb(0xA6, 0xB0, 0xC2),
-                rgb(0x1F, 0xC7, 0xA9),
-                rgb(0x2B, 0xD8, 0xB9),
-                rgb(0x09, 0x14, 0x12),
-                rgb(0x25, 0x2B, 0x38),
-                rgb(0x30, 0x38, 0x49),
-                rgb(0x3B, 0x43, 0x54),
-                rgb(0xEE, 0x47, 0x5E),
-            )
-        } else {
-            (
-                rgb(0xFF, 0xFF, 0xFF),
-                rgb(0x0D, 0x9F, 0x86),
-                rgb(0x14, 0x18, 0x21),
-                rgb(0x4E, 0x58, 0x6B),
-                rgb(0x0D, 0x9F, 0x86),
-                rgb(0x0A, 0x8B, 0x75),
-                rgb(0xFF, 0xFF, 0xFF),
-                rgb(0xF1, 0xF3, 0xF7),
-                rgb(0xE4, 0xE8, 0xF0),
-                rgb(0xD0, 0xD6, 0xE2),
-                rgb(0xD1, 0x2C, 0x43),
-            )
-        };
+    use crate::ui::theme::{Palette, colorref};
+    let p = Palette::new(st.dark);
+    let bg = colorref(p.window_bg);
+    let text_pri = colorref(p.text_primary);
+    let text_sec = colorref(p.text_secondary);
+    let accent = colorref(p.accent);
+    let accent_hover = colorref(p.accent_hover);
+    let accent_fg = colorref(p.accent_fg);
+    let ctrl_bg = colorref(p.control_bg);
+    let ctrl_hover = colorref(p.control_hover);
+    let ctrl_border = colorref(p.control_border);
+    let danger = colorref(p.danger);
 
     let mut ps = Default::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -410,7 +390,7 @@ fn paint_notice(st: &NoticeState, hwnd: HWND) {
             let _ = DeleteObject(stripe_brush.into());
 
             // Outer 2px border frame.
-            let pen = CreatePen(PS_SOLID, px(2).max(1), border);
+            let pen = CreatePen(PS_SOLID, px(2).max(1), accent);
             let old_pen = SelectObject(mem, HGDIOBJ(pen.0));
             let null_brush = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH);
             let old_brush = SelectObject(mem, null_brush);

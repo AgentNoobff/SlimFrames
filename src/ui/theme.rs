@@ -1,14 +1,12 @@
-//! Visual tokens, Windows 11 Mica/dark chrome helpers, and Direct2D vector icons.
+//! Visual tokens, Windows title bar helpers, and Direct2D vector icons.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
-    DWMSBT_NONE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::UI::Controls::MARGINS;
 use windows_numerics::Vector2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,7 +56,10 @@ pub struct Palette {
     pub text_primary: D2D1_COLOR_F,
     pub text_secondary: D2D1_COLOR_F,
     pub text_muted: D2D1_COLOR_F,
+    pub focus: D2D1_COLOR_F,
+    pub selection: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    pub accent_text: D2D1_COLOR_F,
     pub accent_hover: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
     pub accent_fg: D2D1_COLOR_F,
@@ -72,63 +73,74 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn new(dark: bool, mica: bool) -> Self {
+    pub fn new(dark: bool) -> Self {
         if dark {
             Self {
-                window_bg: if mica { rgba(0, 0, 0, 0.0) } else { rgb(0x13, 0x16, 0x1D) },
-                sidebar_bg: if mica { rgba(0x10, 0x13, 0x1A, 0.48) } else { rgb(0x10, 0x13, 0x1A) },
-                card_bg: if mica { rgba(0x1D, 0x22, 0x2D, 0.82) } else { rgb(0x1B, 0x1F, 0x29) },
-                card_hover: if mica { rgba(0x23, 0x29, 0x36, 0.88) } else { rgb(0x21, 0x26, 0x33) },
-                card_border: rgba(0xFF, 0xFF, 0xFF, 0.08),
-                control_bg: rgb(0x24, 0x29, 0x36),
-                control_hover: rgb(0x2C, 0x33, 0x43),
-                control_active: rgb(0x1E, 0x22, 0x2D),
-                control_border: rgba(0xFF, 0xFF, 0xFF, 0.12),
-                divider: rgba(0xFF, 0xFF, 0xFF, 0.07),
-                text_primary: rgb(0xF2, 0xF4, 0xF8),
-                text_secondary: rgb(0xA4, 0xAD, 0xBD),
-                text_muted: rgb(0x7E, 0x87, 0x98),
-                accent: rgb(0x1F, 0xC7, 0xA9),
-                accent_hover: rgb(0x2B, 0xD8, 0xB9),
-                accent_soft: rgba(0x1F, 0xC7, 0xA9, 0.15),
-                accent_fg: rgb(0x09, 0x14, 0x12),
-                danger: rgb(0xEE, 0x47, 0x5E),
-                danger_soft: rgba(0xEE, 0x47, 0x5E, 0.15),
+                window_bg: rgb(0x04, 0x09, 0x0D),
+                sidebar_bg: rgb(0x08, 0x0F, 0x14),
+                card_bg: rgb(0x0D, 0x16, 0x1D),
+                card_hover: rgb(0x11, 0x21, 0x2A),
+                card_border: rgb(0x20, 0x33, 0x3D),
+                control_bg: rgb(0x14, 0x24, 0x2E),
+                control_hover: rgb(0x1C, 0x33, 0x40),
+                control_active: rgb(0x0B, 0x1C, 0x24),
+                control_border: rgb(0x3F, 0x60, 0x6F),
+                divider: rgb(0x2B, 0x43, 0x4E),
+                text_primary: rgb(0xEB, 0xFA, 0xFF),
+                text_secondary: rgb(0xC5, 0xDD, 0xE7),
+                text_muted: rgb(0xA5, 0xBE, 0xCA),
+                focus: rgb(0x41, 0xDA, 0xFE),
+                selection: rgb(0x07, 0x1C, 0x26),
+                accent: rgb(0xFF, 0x3D, 0x4B),
+                accent_text: rgb(0xFF, 0x75, 0x82),
+                accent_hover: rgb(0xFF, 0x50, 0x60),
+                accent_soft: rgba(0xFF, 0x3D, 0x4B, 0.12),
+                accent_fg: rgb(0x0C, 0x05, 0x06),
+                danger: rgb(0xFF, 0x9E, 0x80),
+                danger_soft: rgba(0xFF, 0x58, 0x2B, 0.14),
                 warning_bg: rgba(0xF0, 0xA8, 0x42, 0.14),
                 warning_fg: rgb(0xF6, 0xBD, 0x60),
-                popup_bg: rgb(0x1F, 0x24, 0x30),
-                track_off: rgba(0xFF, 0xFF, 0xFF, 0.16),
-                thumb: rgb(0xF4, 0xF6, 0xFA),
+                popup_bg: rgb(0x11, 0x20, 0x29),
+                track_off: rgb(0x48, 0x65, 0x74),
+                thumb: rgb(0xEB, 0xFA, 0xFF),
             }
         } else {
             Self {
-                window_bg: if mica { rgba(0, 0, 0, 0.0) } else { rgb(0xF4, 0xF6, 0xF9) },
-                sidebar_bg: if mica { rgba(0xEC, 0xEF, 0xF5, 0.56) } else { rgb(0xEB, 0xEE, 0xF4) },
-                card_bg: if mica { rgba(0xFF, 0xFF, 0xFF, 0.88) } else { rgb(0xFF, 0xFF, 0xFF) },
-                card_hover: rgb(0xF9, 0xFA, 0xFC),
-                card_border: rgba(0x0F, 0x17, 0x2A, 0.08),
-                control_bg: rgb(0xF1, 0xF3, 0xF7),
-                control_hover: rgb(0xE6, 0xEA, 0xF0),
-                control_active: rgb(0xDC, 0xE1, 0xEA),
-                control_border: rgba(0x0F, 0x17, 0x2A, 0.12),
-                divider: rgba(0x0F, 0x17, 0x2A, 0.07),
-                text_primary: rgb(0x14, 0x18, 0x21),
-                text_secondary: rgb(0x4E, 0x58, 0x6B),
-                text_muted: rgb(0x64, 0x6E, 0x82),
-                accent: rgb(0x0D, 0x9F, 0x86),
-                accent_hover: rgb(0x0A, 0x8B, 0x75),
-                accent_soft: rgba(0x0D, 0x9F, 0x86, 0.12),
+                window_bg: rgb(0xFC, 0xFE, 0xFF),
+                sidebar_bg: rgb(0xF3, 0xFA, 0xFD),
+                card_bg: rgb(0xFF, 0xFF, 0xFF),
+                card_hover: rgb(0xF1, 0xFA, 0xFE),
+                card_border: rgb(0xD1, 0xE3, 0xE9),
+                control_bg: rgb(0xEE, 0xF7, 0xFB),
+                control_hover: rgb(0xDB, 0xEF, 0xF6),
+                control_active: rgb(0xFF, 0xFF, 0xFF),
+                control_border: rgb(0xA6, 0xC3, 0xCF),
+                divider: rgb(0xC6, 0xDA, 0xE0),
+                text_primary: rgb(0x06, 0x1C, 0x28),
+                text_secondary: rgb(0x28, 0x4A, 0x59),
+                text_muted: rgb(0x42, 0x5F, 0x6B),
+                focus: rgb(0x00, 0x59, 0x77),
+                selection: rgb(0xE5, 0xFA, 0xFF),
+                accent: rgb(0xDC, 0x10, 0x31),
+                accent_text: rgb(0xB6, 0x0A, 0x2B),
+                accent_hover: rgb(0xC6, 0x0E, 0x2C),
+                accent_soft: rgba(0xDC, 0x10, 0x31, 0.08),
                 accent_fg: rgb(0xFF, 0xFF, 0xFF),
-                danger: rgb(0xD1, 0x2C, 0x43),
-                danger_soft: rgba(0xD1, 0x2C, 0x43, 0.12),
+                danger: rgb(0x9D, 0x24, 0x00),
+                danger_soft: rgba(0xD2, 0x43, 0x00, 0.10),
                 warning_bg: rgba(0xC4, 0x7F, 0x17, 0.12),
-                warning_fg: rgb(0x9A, 0x5D, 0x05),
+                warning_fg: rgb(0x85, 0x50, 0x05),
                 popup_bg: rgb(0xFF, 0xFF, 0xFF),
-                track_off: rgba(0x0F, 0x17, 0x2A, 0.18),
+                track_off: rgb(0x77, 0x96, 0xA3),
                 thumb: rgb(0xFF, 0xFF, 0xFF),
             }
         }
     }
+}
+
+pub fn colorref(c: D2D1_COLOR_F) -> COLORREF {
+    let byte = |v: f32| (v * 255.0).round() as u32;
+    COLORREF(byte(c.r) | byte(c.g) << 8 | byte(c.b) << 16)
 }
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
@@ -143,14 +155,12 @@ pub fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a, ..c }
 }
 
-/// Applies dark/light title bar, rounded corners, and Windows 11 Mica when supported.
-pub fn apply_window_chrome(hwnd: HWND, dark: bool) -> bool {
+pub fn apply_window_chrome(hwnd: HWND, dark: bool, palette: &Palette) {
     let dark_val = windows::core::BOOL::from(dark);
     let round = DWMWCP_ROUND;
-    // COLORREF uses 0x00BBGGRR byte order
-    let caption_color: u32 = if dark { 0x001A_1310 } else { 0x00F4_EEEC };
-    let text_color: u32 = if dark { 0x00F8_F4F2 } else { 0x0021_1814 };
-    let border_color: u32 = if dark { 0x003A_3028 } else { 0x00E0_D8D0 };
+    let caption_color = colorref(palette.window_bg);
+    let text_color = colorref(palette.text_primary);
+    let border_color = colorref(palette.divider);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -182,27 +192,6 @@ pub fn apply_window_chrome(hwnd: HWND, dark: bool) -> bool {
             (&raw const border_color).cast(),
             size_of_val(&border_color) as u32,
         );
-    }
-
-    let wants_mica = crate::platform::sys::transparency_enabled();
-    let backdrop = if wants_mica { DWMSBT_MAINWINDOW } else { DWMSBT_NONE };
-    let mica_ok = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&raw const backdrop).cast(),
-            size_of_val(&backdrop) as u32,
-        )
-    }
-    .is_ok();
-
-    if wants_mica && mica_ok {
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.is_ok()
-    } else {
-        let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
-        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-        false
     }
 }
 

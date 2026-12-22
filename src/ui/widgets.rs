@@ -5,7 +5,7 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
 
 use super::renderer::{Renderer, TextKind};
 use super::theme::{IconKind, Palette, draw_icon, with_alpha};
-use crate::config::{AudioTracks, GameCaptureMode, OpenGlCaptureMode, Resolution, VideoCodec};
+use crate::config::{AudioTracks, GameCaptureMode, OpenGlCaptureMode, Resolution, Sound, VideoCodec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CursorKind {
@@ -100,6 +100,9 @@ pub enum UiAction {
     StartHotkeyCapture(HotkeySlot),
     ClearHotkey(HotkeySlot),
     ResetDefaultHotkeys,
+    BrowseSound(Sound),
+    PreviewSound(Sound),
+    ResetSound(Sound),
 
     StartSlider(SliderId, D2D_RECT_F),
     ScrollTrackClick(f32),
@@ -120,6 +123,7 @@ pub enum SliderId {
     Cqp,
     SystemVolume,
     MicVolume,
+    SoundVolume,
 }
 
 #[derive(Clone)]
@@ -448,7 +452,7 @@ pub fn draw_text_box(
     } else {
         p.control_bg
     };
-    let border = if focused { p.accent } else { p.control_border };
+    let border = if focused { p.focus } else { p.control_border };
     r.fill_round(bounds, 6.0, bg);
     r.stroke_round(bounds, 6.0, border, if focused { 1.4 } else { 1.0 });
 
@@ -492,17 +496,17 @@ pub fn draw_text_box(
             let w = r.measure_text(&state.text, TextKind::Label, 4096.0).0;
             r.fill_rect(
                 rect(text_rect.left, bounds.top + 5.0, w.min(text_rect.right - text_rect.left), bounds.bottom - bounds.top - 10.0),
-                p.accent_soft,
+                with_alpha(p.focus, 0.22),
             );
         }
         if !state.text.is_empty() {
             let fg = if enabled { p.text_primary } else { p.text_muted };
-            r.draw_layout(lay, text_rect.left - scroll_x, bounds.top + 5.0, fg);
+            r.draw_layout(lay, text_rect.left - scroll_x, bounds.top + 5.0, fg, false);
         }
     }
 
     if focused && enabled && caret_visible {
-        r.draw_line(caret_x, bounds.top + 6.0, caret_x, bounds.bottom - 6.0, p.accent, 1.5);
+        r.draw_line(caret_x, bounds.top + 6.0, caret_x, bounds.bottom - 6.0, p.focus, 1.5);
     }
 
     r.pop_clip();
@@ -559,7 +563,7 @@ pub fn draw_dropdown_button(
     } else {
         p.control_bg
     };
-    let border = if open { p.accent } else { p.control_border };
+    let border = if open { p.focus } else { p.control_border };
     r.fill_round(bounds, 6.0, bg);
     r.stroke_round(bounds, 6.0, border, if open { 1.4 } else { 1.0 });
 
@@ -573,13 +577,13 @@ pub fn draw_dropdown_button(
 
 pub fn draw_card_frame(r: &Renderer, p: &Palette, bounds: D2D_RECT_F, selected: bool, hovered: bool) {
     let bg = if selected {
-        p.accent_soft
+        p.selection
     } else if hovered {
         p.card_hover
     } else {
         p.card_bg
     };
-    let border = if selected { p.accent } else { p.card_border };
+    let border = if selected { p.focus } else { p.card_border };
     r.fill_round(bounds, 8.0, bg);
     r.stroke_round(bounds, 8.0, border, if selected { 1.3 } else { 1.0 });
 }

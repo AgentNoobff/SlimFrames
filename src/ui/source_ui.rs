@@ -90,13 +90,13 @@ pub fn draw_monitor_diagram(
         let hovered = hovered_id == Some(id);
 
         let bg = if is_sel {
-            p.accent_soft
+            p.selection
         } else if hovered && enabled {
             p.control_hover
         } else {
             p.control_bg
         };
-        let border = if is_sel { p.accent } else { p.control_border };
+        let border = if is_sel { p.focus } else { p.control_border };
         r.fill_round(tile.rect, 6.0, bg);
         r.stroke_round(tile.rect, 6.0, border, if is_sel { 1.6 } else { 1.0 });
 
@@ -118,7 +118,7 @@ pub fn draw_monitor_diagram(
         };
 
         let fg = if enabled { p.text_primary } else { p.text_muted };
-        let sub_fg = if is_sel { p.accent } else { p.text_secondary };
+        let sub_fg = if is_sel { p.focus } else { p.text_secondary };
         if tile_h >= 62.0 {
             let cy = (tile.rect.top + tile.rect.bottom) * 0.5;
             r.draw_text(
@@ -280,7 +280,7 @@ pub fn draw_window_picker(
             let matched = !needle_low.is_empty() && win.title.to_ascii_lowercase().contains(&needle_low);
             let hovered = hovered_id == Some(id);
             if matched {
-                r.fill_round(row_rect, 6.0, p.accent_soft);
+                r.fill_round(row_rect, 6.0, p.selection);
             } else if hovered && enabled {
                 r.fill_round(row_rect, 6.0, with_alpha(p.control_hover, 0.7));
             }
@@ -304,7 +304,7 @@ pub fn draw_window_picker(
             };
             let meta_w = 160.0;
             let title_w = (row_rect.right - row_rect.left - 44.0 - meta_w).max(60.0);
-            let fg = if !enabled { p.text_muted } else if matched { p.accent } else { p.text_primary };
+            let fg = if !enabled { p.text_muted } else if matched { p.focus } else { p.text_primary };
             r.draw_text(&win.title, TextKind::Small, rect(row_rect.left + 38.0, row_rect.top, title_w, row_h), fg, true);
             r.draw_text(&meta, TextKind::SmallRight, rect(row_rect.right - meta_w - 10.0, row_rect.top, meta_w, row_h), p.text_muted, true);
 

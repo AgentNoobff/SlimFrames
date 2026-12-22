@@ -43,12 +43,16 @@ pub fn system_uses_light_theme() -> bool {
     personalize_dword(windows::core::w!("AppsUseLightTheme")).is_some_and(|v| v != 0)
 }
 
-pub fn transparency_enabled() -> bool {
-    personalize_dword(windows::core::w!("EnableTransparency")).is_none_or(|v| v != 0)
-}
-
 /// Opens the native Windows Explorer folder picker initialized to `initial`.
 pub fn pick_folder(owner: isize, initial: &Path) -> Option<PathBuf> {
+    pick_path(owner, Some(initial), true)
+}
+
+pub fn pick_sound(owner: isize, current: Option<&Path>) -> Option<PathBuf> {
+    pick_path(owner, current.and_then(Path::parent), false)
+}
+
+fn pick_path(owner: isize, initial: Option<&Path>, folders: bool) -> Option<PathBuf> {
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
         CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -57,7 +61,8 @@ pub fn pick_folder(owner: isize, initial: &Path) -> Option<PathBuf> {
         FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
         IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
-    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::core::{HSTRING, w};
 
     struct StaGuard(bool);
     impl Drop for StaGuard {
@@ -71,9 +76,18 @@ pub fn pick_folder(owner: isize, initial: &Path) -> Option<PathBuf> {
     let _sta = StaGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok());
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).ok()?;
-        if initial.is_dir() {
+        let mut opts = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+        if folders {
+            opts |= FOS_PICKFOLDERS;
+        } else {
+            dialog.SetTitle(w!("Choose a hotkey sound")).ok()?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("Sounds (MP4, M4A, MP3, WAV)"),
+                pszSpec: w!("*.mp4;*.m4a;*.mp3;*.wav"),
+            }]).ok()?;
+        }
+        dialog.SetOptions(opts).ok()?;
+        if let Some(initial) = initial.filter(|p| p.is_dir()) {
             let folder = HSTRING::from(initial.as_os_str());
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&folder, None) {
                 let _ = dialog.SetFolder(&item);
@@ -106,16 +120,31 @@ static SHOW_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsi
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHOW_WAITER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
+pub const DAEMON_CLASS: windows::core::PCWSTR = windows::core::w!("SlimFramesDaemonWindow");
+
+pub fn instance_name(settings: Option<&Path>) -> windows::core::HSTRING {
+    let key = settings.map_or(String::new(), |p| p.to_string_lossy().to_lowercase());
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    windows::core::HSTRING::from(format!("Local\\slimframes-{hash:016x}"))
+}
+
 pub fn single_instance(settings: Option<&Path>) -> bool {
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::{CreateEventW, SetEvent};
-    let key = settings.map_or(String::new(), |p| p.to_string_lossy().to_lowercase());
-    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    let name = windows::core::HSTRING::from(format!("Local\\slimframes-{hash:016x}"));
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE};
+    let name = instance_name(settings);
     let Ok(event) = (unsafe { CreateEventW(None, false, false, &name) }) else { return true };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
+            // Transfer the launcher's foreground permission to this profile's running daemon.
+            if let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), None, DAEMON_CLASS, &name) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+            }
             let _ = SetEvent(event);
             let _ = CloseHandle(event);
         }
@@ -504,10 +533,10 @@ fn round_dot(size: i32, background: [u8; 3], colour: [u8; 3]) -> Vec<u32> {
     pixels
 }
 
-const HUD_BG: [u8; 3] = [0x1B, 0x1F, 0x28];
-const HUD_DOT_ON: [u8; 3] = [0xEE, 0x47, 0x5E];
-const HUD_DOT_OFF: [u8; 3] = [0x60, 0x69, 0x7A];
-const HUD_TEXT: [u8; 3] = [0xEE, 0xF1, 0xF6];
+const HUD_BG: [u8; 3] = [0x04, 0x09, 0x0D];
+const HUD_DOT_ON: [u8; 3] = [0xFF, 0x3D, 0x4B];
+const HUD_DOT_OFF: [u8; 3] = [0xA5, 0xBE, 0xCA];
+const HUD_TEXT: [u8; 3] = [0xEB, 0xFA, 0xFF];
 
 unsafe extern "system" fn flash_procedure(
     window: HWND,
@@ -597,7 +626,8 @@ fn show_toast(text: &str) -> windows::core::Result<()> {
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| register_aumid(AUMID, "SlimFrames"));
 
-    let xml = format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual></toast>", escape_xml(text));
+    // Windows plays toast audio outside our process, bypassing capture exclusion.
+    let xml = format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual><audio silent=\"true\"/></toast>", escape_xml(text));
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;

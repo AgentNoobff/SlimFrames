@@ -13,28 +13,39 @@
 
 :root {
   color-scheme: light;
-  --paper: #f1eee6;
-  --ink: #242923;
-  --muted: #62685f;
-  --rule: #c9c8bc;
-  --accent: #bd4b2d;
-  --link: #91351f;
-  --thread: #59624f;
-  --on-accent: #fff;
+  --hover: #000;
+  --paper: #fcfeff;
+  --ink: #061c28;
+  --muted: #425f6b;
+  --rule: #c6dae0;
+  --accent: #dc1031;
+  --link: #b60a2b;
+  --on-accent: #ffffff;
+  --sun: #ff2039;
+  --far: #00b5ef;
+  --middle: #009dc4;
+  --thread: #005977;
+  --sky: #e5faff;
+  scrollbar-color: var(--muted) var(--paper);
   --mono: "DM Mono", "Courier New", monospace;
   --gutter: clamp(22px, 5.3vw, 84px);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #171b18;
-  --ink: #e8e9df;
-  --muted: #aeb4a9;
-  --rule: #454b44;
-  --accent: #ed926e;
-  --link: #f2a181;
-  --thread: #d5ddcf;
-  --on-accent: #171b18;
+  --hover: #fff;
+  --paper: #04090d;
+  --ink: #ebfaff;
+  --muted: #a5beca;
+  --rule: #2b434e;
+  --accent: #ff3d4b;
+  --link: #ff7582;
+  --on-accent: #0c0506;
+  --sun: #ff3547;
+  --far: #a0eeff;
+  --middle: #41dafe;
+  --thread: #46bade;
+  --sky: #071c26;
 }
 
 * {
@@ -74,7 +85,7 @@ svg:not([fill]) {
   stroke-linejoin: round;
   stroke-linecap: round;
 }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 4px }
 .skip, .skip:hover { position: fixed; top: -6em; left: var(--gutter); background: var(--ink); color: var(--paper); padding: 10px 16px }
 .skip:focus { top: 10px; z-index: 30 }
 
@@ -82,7 +93,7 @@ header { border-bottom: 1px solid var(--rule) }
 .topbar, nav, .actions, .actions a { display: flex; align-items: center }
 .topbar { min-height: 65px; justify-content: space-between }
 .wordmark { font-size: 19px; letter-spacing: -.03em; font-weight: 800 }
-.wordmark span { color: var(--accent) }
+.wordmark span { color: var(--link) }
 nav { gap: clamp(18px, 3vw, 42px); font-size: 13px; font-weight: 700; color: var(--muted) }
 nav a { line-height: 44px }
 .menu-button { display: none }
@@ -131,6 +142,8 @@ kbd {
   border-bottom-width: 2px;
   border-radius: 4px;
   font: .69em/1.45 var(--mono);
+  color: var(--link);
+  background: color-mix(in srgb, var(--accent) 5%, var(--paper));
   letter-spacing: 0;
   text-align: center;
 }
@@ -170,7 +183,7 @@ kbd {
 @keyframes sweep {
   to { transform: translate3d(60%, 0, 0) skewX(-25deg) }
 }
-.actions .download:hover { background-color: var(--link) }
+.actions .download:hover { background-color: color-mix(in srgb, var(--accent) 90%, var(--hover)) }
 .actions .download { transition: background-color .32s ease }
 .source { border-bottom: 1px solid var(--rule) }
 .source:hover { border-color: currentColor }
@@ -215,7 +228,10 @@ kbd {
   border-radius: inherit;
   pointer-events: none;
 }
-.sky { position: relative }
+.sky { position: relative; background: var(--sky) }
+.opening .sky { background: var(--paper) }
+@media (prefers-reduced-motion: no-preference) { .opening .sky { animation: tint .64s ease-out 1.28s forwards } }
+@keyframes tint { to { background: var(--sky) } }
 /* In the 480 × 250 scene, the sun starts at (303, 88) with a radius of 39. */
 .sky::before {
   content: "";
@@ -227,7 +243,7 @@ kbd {
   translate: -50% -50%;
   transform: var(--orbit, none);
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--sun);
 }
 .scene { position: relative; display: block; width: 100%; aspect-ratio: 480 / 250 }
 @media (prefers-reduced-motion: no-preference) {
@@ -260,7 +276,7 @@ kbd {
     visibility: hidden;
     inset: calc(31.25cqw - 9.5px) calc(50% - 11px) calc(100% - 31.25cqw - 12.5px);
     border-radius: 50%;
-    border-color: var(--accent);
+    border-color: var(--sun);
   }
   65% { border-color: var(--ink) }
 }
@@ -298,8 +314,8 @@ input[type="range"] {
   appearance: none;
   /* The visual thumb eases back across the seam while the input keeps the true time. */
   background:
-    radial-gradient(circle closest-side, var(--accent) 91%, transparent 100%) var(--progress) center / 11px 11px no-repeat,
-    linear-gradient(to right, var(--accent) var(--progress), var(--rule) 0) center / 100% 2px no-repeat;
+    radial-gradient(circle closest-side, var(--link) 91%, transparent 100%) var(--progress) center / 11px 11px no-repeat,
+    linear-gradient(to right, var(--link) var(--progress), var(--rule) 0) center / 100% 2px no-repeat;
   cursor: pointer;
 }
 input::-webkit-slider-thumb {
@@ -421,6 +437,7 @@ input::-moz-range-thumb {
 .guide ol { padding-left: 1.45em; margin-top: 1.3em }
 .guide li { padding-left: .35em; margin-bottom: .75em }
 .guide p + p { margin-top: 1.6em }
+.guide li::marker { color: var(--link); font-weight: 800 }
 .guide a { color: var(--link); text-decoration: underline; text-underline-offset: .18em }
 .guide a:hover { color: var(--ink) }
 

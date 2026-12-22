@@ -8,7 +8,7 @@ const sky = reel.querySelector(".sky")
 const ctx = canvas.getContext("2d")
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)")
 const corners = new Path2D("M21 39V21h18m402 0h18v18M21 211v18h18m402 0h18v-18")
-let paper, ink, thread
+let paper, ink, thread, far, middle
 const duration = Number(slider.max)
 // A history traversal can rebuild the document or restore it from the back/forward cache.
 const returning = performance.getEntriesByType("navigation")[0]?.type === "back_forward"
@@ -33,7 +33,7 @@ function resize() {
   canvas.height = Math.round(width * 250 / 480)
   ctx.setTransform(width / 480, 0, 0, canvas.height / 250, 0, 0)
   const css = getComputedStyle(canvas)
-  ;[paper, ink, thread] = ["--paper", "--ink", "--thread"]
+  ;[paper, ink, thread, far, middle] = ["--paper", "--ink", "--thread", "--far", "--middle"]
     .map(name => css.getPropertyValue(name).trim())
   draw(position)
 }
@@ -70,12 +70,14 @@ function draw(seconds) {
   sky.style.setProperty("--orbit", `translate(${100 * x / 78}%, ${100 * y / 78}%)`)
   ctx.clearRect(0, 0, 480, 250)
 
-  ctx.strokeStyle = thread
+  ctx.strokeStyle = far
   ctx.lineWidth = 1.1
-  ridge(18, .5, u => curve(152 + 30*u, 113, 106 + 150*u, 305 + 34*u + drift*.65,
+  ridge(18, .7, u => curve(152 + 30*u, 113, 106 + 150*u, 305 + 34*u + drift*.65,
     125 + 70*u - swell/2, 107, 80, 444, 78 + 120*u, 103 + 120*u))
-  ridge(19, .74, u => curve(137 + 102*u, 55, 144 + 95*u, 159 - 66*u - drift*.55,
+  ctx.strokeStyle = middle
+  ridge(19, .85, u => curve(137 + 102*u, 55, 144 + 95*u, 159 - 66*u - drift*.55,
     105 + 95*u + swell, 63, 0, 333 - 26*u, 241 - 41*u, 124 + 131*u))
+  ctx.strokeStyle = thread
   ridge(22, 1, u => curve(154 + 172*u, 79, 137 + 85*u, 217 + 96*u + drift,
     187 + 79*u - swell*.65, 83, 47, 388, 115 + 185*u, 186 + 78*u))
   ctx.strokeStyle = ink

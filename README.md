@@ -8,7 +8,7 @@
 
 **The lightest screen recorder for Windows.**
 
-SlimFrames runs in the tray as a single 2.1 MB executable. Press `Alt+H` to save the last 30 seconds. The settings window only opens when you need it.
+SlimFrames opens Settings on launch and keeps running in the tray when you close the window. Press `Alt+H` to save the last 30 seconds.
 
 In the [1080p60 replay test](#comparison), SlimFrames used 3.3% CPU compared with 6.46% for OBS Studio on the same Core i3.
 
@@ -61,7 +61,7 @@ SlimFrames stays out of the way in the Windows notification area. The tray icon 
 
 ## Settings Window
 
-Clicking **Settings...** in the tray menu opens an on-demand native Direct2D settings window (`Ctrl+F` search, monitor and window source selection, interactive region crop overlay, hardware encoder and GPU routing controls, audio device pickers, game capture safe-list management, and live hotkey capture). Closing the window frees its UI resources while the tray daemon continues running.
+Run `slimframes.exe` again or click **Settings...** in the tray menu to reopen Settings or bring the existing window forward. Use `Ctrl+F` to search for capture sources, cropping, encoders, GPU routing, audio devices, game capture, and hotkeys. Closing the window frees its UI resources and keeps recording and replay buffering active.
 
 <div align="center">
 
@@ -180,6 +180,12 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 
 All hotkeys can be changed or set to `null` in `settings.json` and reloaded live from the tray menu.
 
+In **Settings → Hotkeys**, adjust sound volume or set it to 0 to mute. Each action has **Preview**, **Browse**, and **Reset** controls. SlimFrames plays up to five seconds from the first audio track of an MP4, M4A, MP3, or WAV file. Keep the file in place. If Windows can't read it, SlimFrames uses the built-in sound.
+
+**Audio → Desktop Audio → All outputs** captures audio across playback devices and excludes SlimFrames, including hotkey sounds and previews. This uses [Windows process loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). If unavailable, SlimFrames captures the default device. Single-device capture mutes hotkey sounds while recording or buffering. A microphone can still pick up sound from speakers.
+
+The built-in sounds are [CC0](https://creativecommons.org/publicdomain/zero/1.0/) clips from Freesound. Qvantor created [UI Toast Notification](https://freesound.org/people/Qvantor/sounds/878254/) for replay saves and [UI Pop-up Open](https://freesound.org/people/Qvantor/sounds/878253/) and [UI Pop-up Close](https://freesound.org/people/Qvantor/sounds/878252/) for recording. The buffer tones are the fourth- and third-last effects in [On/Off sounds (with variation)](https://freesound.org/people/Teh_Bucket/sounds/625753/) by Teh_Bucket.
+
 ## Configuration
 
 Right-click or left-click the tray icon and choose **Settings...** to configure SlimFrames in the native settings UI, or edit `%APPDATA%\slimframes\settings.json` directly (or `settings.json` next to `slimframes.exe` in portable mode). A plain-language reference (`settings-guide.txt`) is generated in the same folder. Click **Reload Settings** in the tray menu after saving manual edits. You can keep `//` line notes inside `settings.json`, though changing options from the GUI or tray menu rewrites the file cleanly and clears custom comments.
@@ -208,7 +214,7 @@ Right-click or left-click the tray icon and choose **Settings...** to configure 
 | `opengl_capture_mode` | `"auto"` | OpenGL frame transfer method (`"auto"`, `"fast_gpu"`, or `"compatible"`) |
 | `system_audio` | `true` | Capture desktop audio via WASAPI loopback |
 | `system_volume` | `1.0` | System audio gain (`0.0` to `2.0`) |
-| `system_device` | `null` | Specific render device ID, or `null` for Windows default |
+| `system_device` | `null` | `null` for all outputs except SlimFrames, `"windows_default"` to follow the default playback device, or a specific device ID |
 | `mic` | `false` | Capture microphone audio |
 | `mic_volume` | `1.0` | Microphone gain (`0.0` to `2.0`) |
 | `mic_device` | `null` | Specific capture device ID, or `null` for Windows default |
@@ -219,6 +225,7 @@ Right-click or left-click the tray icon and choose **Settings...** to configure 
 | `toast_notifications` | `false` | Show Windows toast notifications on save |
 | `auto_update` | `true` | Automatically download and install new releases from GitHub |
 | `hotkeys` | `Alt+H`, `Ctrl+Alt+R`, `Ctrl+Alt+P` | Global shortcuts for `save_replay`, `record`, `pause`, and `replay` |
+| `sounds` | `{"volume":70,"custom":{}}` | Hotkey volume (0 to 100) and optional file paths for `replay_saved`, `recording_started`, `recording_stopped`, `buffer_started`, and `buffer_stopped` |
 
 ## Game Capture and Performance Settings
 

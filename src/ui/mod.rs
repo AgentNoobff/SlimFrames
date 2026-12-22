@@ -4,19 +4,20 @@ mod overlay;
 mod pages;
 mod renderer;
 mod source_ui;
-mod theme;
+pub(crate) mod theme;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, GetMonitorInfoW, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,11 +27,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MINMAXINFO, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WHEEL_DELTA, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WHEEL_DELTA, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW,
 };
@@ -58,7 +60,6 @@ use crate::platform::sys;
 const WM_APP_SYNC: u32 = WM_APP + 10;
 const WM_APP_FOCUS: u32 = WM_APP + 11;
 
-const TIMER_ANIM_ID: usize = 1;
 const TIMER_CARET_ID: usize = 2;
 const TIMER_DEBOUNCE_ID: usize = 3;
 
@@ -204,9 +205,9 @@ struct WindowState {
     tracking_leave: bool,
 
     scroll_y: f32,
-    scroll_target_y: f32,
+    wheel_frames: VecDeque<f32>,
     toggle_anims: HashMap<u64, (bool, f32)>,
-    anim_timer: bool,
+    last_frame: Option<Instant>,
     caret_timer: bool,
     debounce_deadline: Option<Instant>,
     banner: Option<(String, bool, Instant)>,
@@ -248,7 +249,26 @@ fn run_ui_thread(
             let _ = ready.send(Ok(hwnd.0 as isize));
 
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            loop {
+                if boxed_state.last_frame.is_some() {
+                    // Wake for input even while DXGI is waiting for the next refresh.
+                    let handles = [*boxed_state.renderer.frame_ready];
+                    let wait = unsafe {
+                        MsgWaitForMultipleObjectsEx(Some(&handles), 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                    };
+                    if wait.0 != WAIT_OBJECT_0.0 + handles.len() as u32 {
+                        boxed_state.step_animations();
+                        boxed_state.render();
+                    }
+                    if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        continue;
+                    }
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                } else if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                    break;
+                }
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -333,8 +353,8 @@ fn create_settings_window(
     .map_err(|e| e.to_string())?;
 
     let dark = !sys::system_uses_light_theme();
-    let mica = apply_window_chrome(hwnd, dark);
-    let palette = Palette::new(dark, mica);
+    let palette = Palette::new(dark);
+    apply_window_chrome(hwnd, dark, &palette);
 
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
@@ -385,9 +405,9 @@ fn create_settings_window(
         hovered_id: None,
         tracking_leave: false,
         scroll_y: 0.0,
-        scroll_target_y: 0.0,
+        wheel_frames: VecDeque::new(),
         toggle_anims: HashMap::new(),
-        anim_timer: false,
+        last_frame: None,
         caret_timer: false,
         debounce_deadline: None,
         banner: None,
@@ -533,13 +553,6 @@ impl WindowState {
         self.invalidate();
     }
 
-    fn ensure_anim_timer(&mut self) {
-        if !self.anim_timer {
-            let _ = unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM_ID, 16, None) };
-            self.anim_timer = true;
-        }
-    }
-
     fn schedule_debounced_apply(&mut self) {
         self.debounce_deadline = Some(Instant::now() + Duration::from_millis(320));
         let _ = unsafe { SetTimer(Some(self.hwnd), TIMER_DEBOUNCE_ID, 330, None) };
@@ -567,29 +580,62 @@ impl WindowState {
         !was_on
     }
 
-    fn step_animations(&mut self) {
-        let mut active = false;
-        if (self.scroll_target_y - self.scroll_y).abs() > 0.35 {
-            self.scroll_y += (self.scroll_target_y - self.scroll_y) * 0.32;
-            active = true;
-        } else {
-            self.scroll_y = self.scroll_target_y;
+    fn scroll_to(&mut self, y: f32) {
+        self.wheel_frames.clear();
+        self.scroll_y = y;
+    }
+
+    fn scroll_wheel(&mut self, dy: f32, limit: f32, precision: bool) {
+        if dy == 0.0 {
+            return;
         }
+        if precision {
+            self.scroll_to((self.scroll_y + dy).clamp(0.0, limit));
+            self.invalidate();
+            return;
+        }
+
+        if self.wheel_frames.back().is_some_and(|end| (end - self.scroll_y) * dy < 0.0) {
+            self.wheel_frames.clear();
+        }
+        let end = self.wheel_frames.back().copied().unwrap_or(self.scroll_y);
+        let travel = (end + dy).clamp(0.0, limit) - end;
+        if travel == 0.0 {
+            return;
+        }
+
+        // One notch spans four refreshes at 60 Hz. Overlap successive notches
+        // on the same frames, so a burst never queues a long animation.
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let hz = self.monitors.iter()
+            .find(|m| m.hmonitor == monitor.0 as isize && m.refresh_hz > 1)
+            .map_or(60, |m| m.refresh_hz);
+        let pixels = (travel.abs() * self.renderer.dpi / 96.0).round() as usize;
+        let frames = (hz.div_ceil(15) as usize).min(pixels).clamp(1, 32);
+        self.wheel_frames.resize(frames.max(self.wheel_frames.len()), end);
+        for (i, y) in self.wheel_frames.iter_mut().enumerate() {
+            *y += travel * ((i + 1).min(frames) as f32 / frames as f32);
+        }
+        self.last_frame.get_or_insert_with(Instant::now);
+        self.invalidate();
+    }
+
+    fn step_animations(&mut self) {
+        let now = Instant::now();
+        let Some(last) = self.last_frame.replace(now) else { return };
+        let elapsed = now.duration_since(last).as_secs_f32();
+        if let Some(y) = self.wheel_frames.pop_front() {
+            self.scroll_y = y;
+        }
+        let fade = 1.0 - (-elapsed / 0.040).exp();
         self.toggle_anims.retain(|_, (target, cur)| {
             let goal = if *target { 1.0 } else { 0.0 };
-            if (goal - *cur).abs() > 0.02 {
-                *cur += (goal - *cur) * 0.34;
-                active = true;
-                true
-            } else {
-                false
-            }
+            *cur += (goal - *cur) * fade;
+            (goal - *cur).abs() > 0.01
         });
-        if !active && self.anim_timer {
-            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_ANIM_ID) };
-            self.anim_timer = false;
+        if self.toggle_anims.is_empty() && self.wheel_frames.is_empty() {
+            self.last_frame = None;
         }
-        self.invalidate();
     }
 
     fn live_probe_report_for(&self, codec: VideoCodec) -> EncoderProbeReport {
@@ -620,7 +666,6 @@ impl WindowState {
 
         let max_scroll = self.layout.as_ref().map_or(0.0, |l| l.max_scroll_y);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
-        self.scroll_target_y = self.scroll_target_y.clamp(0.0, max_scroll);
 
         self.renderer.begin(self.palette.window_bg);
         let banner_pair = self.banner.as_ref().map(|(m, e, _)| (m.clone(), *e));
@@ -654,7 +699,7 @@ impl WindowState {
             open_dropdown: self.open_dropdown,
             active_slider: self.active_slider.map(|(s, _)| s),
             hovered_id: self.hovered_id,
-            scroll_y: self.scroll_y,
+            scroll_y: self.renderer.snap(self.scroll_y),
             banner: banner_pair.as_ref(),
             update: &self.snapshot.update,
             update_banner_dismissed: self.update_banner_dismissed,
@@ -733,8 +778,7 @@ impl WindowState {
                 self.set_focus(None);
                 self.search_box.set("");
                 self.active_tab = tab;
-                self.scroll_y = 0.0;
-                self.scroll_target_y = 0.0;
+                self.scroll_to(0.0);
                 if tab == NavTab::Source || tab == NavTab::GameCapture {
                     self.renderer.clear_icons();
                     self.monitors = capture::list_monitors();
@@ -768,8 +812,7 @@ impl WindowState {
             }
             UiAction::ClearSearch => {
                 self.search_box.set("");
-                self.scroll_y = 0.0;
-                self.scroll_target_y = 0.0;
+                self.scroll_to(0.0);
             }
             UiAction::ToggleAutoReplay => {
                 self.draft.auto_replay = self.flip_toggle(self.draft.auto_replay);
@@ -992,10 +1035,10 @@ impl WindowState {
             UiAction::PickDropdownItem(dd, idx) => {
                 match dd {
                     DropdownId::SystemAudioDevice => {
-                        self.draft.system_device = if idx == 0 {
-                            None
-                        } else {
-                            self.playback_devices.get(idx - 1).map(|d| d.id.clone())
+                        self.draft.system_device = match idx {
+                            0 => None,
+                            1 => Some(audio::FOLLOW_DEFAULT.to_owned()),
+                            _ => self.playback_devices.get(idx - 2).map(|d| d.id.clone()),
                         };
                         self.emit_apply_now();
                     }
@@ -1081,6 +1124,19 @@ impl WindowState {
                 self.draft.hotkeys = config::Hotkeys::default();
                 self.emit_apply_now();
             }
+            UiAction::BrowseSound(sound) => {
+                let current = self.draft.sounds.custom.get(&sound).map(|p| p.as_path());
+                if let Some(path) = sys::pick_sound(self.hwnd.0 as isize, current) {
+                    self.draft.sounds.custom.insert(sound, path);
+                    self.emit_apply_now();
+                    self.draft.sounds.preview(sound);
+                }
+            }
+            UiAction::PreviewSound(sound) => self.draft.sounds.preview(sound),
+            UiAction::ResetSound(sound) => {
+                self.draft.sounds.custom.remove(&sound);
+                self.emit_apply_now();
+            }
             UiAction::StartSlider(sid, track) => {
                 self.active_slider = Some((sid, track));
                 self.update_slider_from_x(sid, track, click_x_dip);
@@ -1092,8 +1148,7 @@ impl WindowState {
                     && lay.max_scroll_y > 0.0
                 {
                     let frac = ((y_dip - track.top) / (track.bottom - track.top).max(1.0)).clamp(0.0, 1.0);
-                    self.scroll_target_y = frac * lay.max_scroll_y;
-                    self.ensure_anim_timer();
+                    self.scroll_to(frac * lay.max_scroll_y);
                 }
             }
         }
@@ -1103,7 +1158,7 @@ impl WindowState {
     fn start_toggle_anim(&mut self, was_on: bool) {
         if let Some(id) = self.hovered_id {
             self.toggle_anims.insert(id, (!was_on, if was_on { 1.0 } else { 0.0 }));
-            self.ensure_anim_timer();
+            self.last_frame.get_or_insert_with(Instant::now);
         }
     }
 
@@ -1123,6 +1178,9 @@ impl WindowState {
             }
             SliderId::MicVolume => {
                 self.draft.mic_volume = ((t * MAX_VOLUME) * 20.0).round() / 20.0;
+            }
+            SliderId::SoundVolume => {
+                self.draft.sounds.volume = (t * 100.0).round() as u8;
             }
         }
         self.schedule_debounced_apply();
@@ -1224,6 +1282,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            st.renderer.update_text_rendering(hwnd);
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             unsafe {
                 let _ = SetWindowPos(
@@ -1243,14 +1302,20 @@ unsafe extern "system" fn settings_wnd_proc(
             st.invalidate();
             LRESULT(0)
         }
+        WM_EXITSIZEMOVE => {
+            st.renderer.update_text_rendering(hwnd);
+            st.invalidate();
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
+            st.renderer.update_text_rendering(hwnd);
+            st.invalidate();
             if lparam.0 != 0 {
                 let name = unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default();
                 if name == "ImmersiveColorSet" {
                     let dark = !sys::system_uses_light_theme();
-                    let mica = apply_window_chrome(hwnd, dark);
-                    st.palette = Palette::new(dark, mica);
-                    st.invalidate();
+                    st.palette = Palette::new(dark);
+                    apply_window_chrome(hwnd, dark, &st.palette);
                 }
             }
             LRESULT(0)
@@ -1284,7 +1349,8 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_APP_FOCUS => {
             st.update_banner_dismissed = false;
             unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let show = if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+                let _ = ShowWindow(hwnd, show);
                 let _ = SetForegroundWindow(hwnd);
             }
             st.invalidate();
@@ -1292,7 +1358,6 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_TIMER => {
             match wparam.0 {
-                TIMER_ANIM_ID => st.step_animations(),
                 TIMER_CARET_ID => {
                     st.caret_visible = !st.caret_visible;
                     st.invalidate();
@@ -1385,10 +1450,19 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
-            let max_s = st.layout.as_ref().map_or(0.0, |l| l.max_scroll_y);
-            if max_s > 0.0 {
-                st.scroll_target_y = (st.scroll_target_y - delta * 48.0).clamp(0.0, max_s);
-                st.ensure_anim_timer();
+            if let Some(layout) = &st.layout && layout.max_scroll_y > 0.0 {
+                let mut lines = 3u32;
+                let _ = unsafe {
+                    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some((&raw mut lines).cast()), Default::default())
+                };
+                // Keep fractional wheel input until the final pixel snap during paint.
+                let distance = if lines == u32::MAX {
+                    layout.viewport_height
+                } else {
+                    let line = st.renderer.measure_text("Ag", renderer::TextKind::Label, 100.0).1;
+                    (lines as f32 * line).min(layout.viewport_height)
+                };
+                st.scroll_wheel(-delta * distance, layout.max_scroll_y, delta.fract() != 0.0);
             }
             LRESULT(0)
         }
@@ -1457,8 +1531,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
                             st.text_box_mut(key).insert_str(&clean);
                             if key == TextKey::Search || key == TextKey::WindowFilter {
-                                st.scroll_y = 0.0;
-                                st.scroll_target_y = 0.0;
+                                st.scroll_to(0.0);
                             }
                         }
                     }
@@ -1505,8 +1578,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.text_box_mut(key).insert_char(ch);
                     st.caret_visible = true;
                     if key == TextKey::Search || key == TextKey::WindowFilter {
-                        st.scroll_y = 0.0;
-                        st.scroll_target_y = 0.0;
+                        st.scroll_to(0.0);
                     }
                     st.invalidate();
                 }
@@ -1526,7 +1598,15 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_PAINT => {
             let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
-            st.render();
+            if st.last_frame.is_none() {
+                // Consume the DXGI signal for idle paints too. Otherwise the
+                // first two scroll frames can use the same refresh interval.
+                if unsafe { WaitForSingleObject(*st.renderer.frame_ready, 0) } == WAIT_OBJECT_0 {
+                    st.render();
+                } else {
+                    st.last_frame = Some(Instant::now());
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1541,9 +1621,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if st.anim_timer {
-                let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM_ID) };
-            }
+            st.last_frame = None;
             if st.caret_timer {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_CARET_ID) };
             }
