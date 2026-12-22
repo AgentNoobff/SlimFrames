@@ -372,6 +372,19 @@ fn create_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device
     ))
 }
 
+/// Rational deadline advancement keeps long recordings locked to `fps` without drift.
+fn next_slot_deadline(origin: Instant, tick: &mut u64, fps: u64, acquired: Instant, interval: Duration) -> Instant {
+    *tick += 1;
+    let target = origin + Duration::from_nanos((*tick as u128 * 1_000_000_000u128 / fps.max(1) as u128) as u64);
+    if target + interval / 2 <= acquired {
+        let elapsed = acquired.saturating_duration_since(origin).as_nanos();
+        let next_tick = (elapsed * fps.max(1) as u128 / 1_000_000_000u128) as u64 + 1;
+        *tick = next_tick;
+        return origin + Duration::from_nanos((next_tick as u128 * 1_000_000_000u128 / fps.max(1) as u128) as u64);
+    }
+    target
+}
+
 /// Hands on new pictures until `stop` or until `keep` says no, at most `fps` a second.
 fn run(
     (mut output, duplication): (Output, IDXGIOutputDuplication),
@@ -381,16 +394,20 @@ fn run(
     keep: &mut dyn FnMut() -> bool,
     on_frame: &mut OnFrame,
 ) -> Result<(), String> {
-    let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+    let fps = fps.max(1) as u64;
+    let interval = Duration::from_nanos((1_000_000_000u64 + fps / 2) / fps);
+    let wake_margin = Duration::from_millis(2).min(interval / 4);
+    let acquire_timeout_ms = interval.as_millis().clamp(4, 16) as u32;
     let mut duplication = Some(duplication);
     // A new duplication's first picture can come before the desktop is in it (black).
     let mut have_image = false;
     let mut pointer = Pointer::default();
-    let mut next = Instant::now();
-    let mut sleep_until = next;
+    let origin = Instant::now();
+    let mut tick = 0u64;
+    let mut next = origin;
+    let mut retry_at: Option<Instant> = None;
     // Invalid calls since the last picture.
     let mut invalid_calls = 0;
-    let mut timeouts = 0u32;
     let mut cursor_drawn = false;
     // At display cadence, release before sleeping so the compositor can
     // produce the next desktop image while the capture thread is asleep.
@@ -402,10 +419,12 @@ fn run(
     }
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        if sleep_until > now {
-            // Sleep in <= 100 ms chunks so stop signals are noticed promptly at low FPS.
-            thread::sleep((sleep_until - now).min(Duration::from_millis(100)));
-            continue;
+        if let Some(until) = retry_at {
+            if until > now {
+                thread::sleep((until - now).min(Duration::from_millis(100)));
+                continue;
+            }
+            retry_at = None;
         }
         // Lost on mode switches or secure desktop (UAC), reacquired once Windows allows it.
         let Some(dup) = duplication.as_ref() else {
@@ -414,37 +433,34 @@ fn run(
                 return Ok(());
             }
             match output.duplicate_again() {
-                Ok(d) => (duplication, have_image) = (Some(d), false),
+                Ok(d) => (duplication, have_image, next) = (Some(d), false, now),
                 Err(e) if [E_ACCESSDENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED].contains(&e.code()) => {
-                    sleep_until = now + Duration::from_millis(250);
-                    next = sleep_until;
+                    retry_at = Some(now + Duration::from_millis(250));
                 }
                 Err(e) => return Err(e.to_string()),
             }
             continue;
         };
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        // A bounded wait covers small vblank phase errors. A long wait can
-        // starve the encoder sharing this D3D device.
-        match unsafe { dup.AcquireNextFrame(2, &mut info, &mut resource) } {
-            Ok(()) => timeouts = 0,
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                timeouts = timeouts.saturating_add(1);
-                if timeouts <= 4 {
-                    sleep_until = now + Duration::from_millis(1);
-                } else {
-                    sleep_until = now + interval;
-                    next = sleep_until;
-                }
+        if next > now {
+            let remaining = next - now;
+            if remaining > wake_margin {
+                // Wake slightly early so thread sleep overshoot does not miss the vblank.
+                thread::sleep((remaining - wake_margin).min(Duration::from_millis(100)));
                 continue;
             }
+        }
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        // AcquireNextFrame does not hold the D3D immediate context lock, so waiting up
+        // to one frame interval catches vblanks cleanly without starving the encoder.
+        match unsafe { dup.AcquireNextFrame(acquire_timeout_ms, &mut info, &mut resource) } {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
             // Invalid calls can happen transiently while a display mode switch is in progress.
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || (e.code() == DXGI_ERROR_INVALID_CALL && invalid_calls < 20) => {
                 invalid_calls += u32::from(e.code() == DXGI_ERROR_INVALID_CALL);
                 duplication = None;
-                sleep_until = Instant::now() + Duration::from_millis(50);
-                next = sleep_until;
+                retry_at = Some(Instant::now() + Duration::from_millis(50));
                 continue;
             }
             Err(e) => return Err(e.to_string()),
@@ -461,7 +477,7 @@ fn run(
             let ptr_visible = info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool();
             if !(cursor && have_image && (ptr_visible || cursor_drawn)) {
                 // Mouse recentering can otherwise cause an unpaced acquisition loop.
-                sleep_until = acquired + interval.min(Duration::from_millis(4));
+                retry_at = Some(acquired + interval.min(Duration::from_millis(4)));
                 continue;
             }
         }
@@ -482,14 +498,7 @@ fn run(
         };
         drop(frame);
         frame_result.map_err(|e| e.to_string())?;
-        next += interval;
-        if next <= acquired {
-            // Never follow a missed deadline with a burst of stale frames.
-            // Preserve phase across small overruns rather than losing a full frame.
-            next += interval;
-            if next <= acquired { next = acquired + interval; }
-        }
-        sleep_until = next;
+        next = next_slot_deadline(origin, &mut tick, fps, acquired, interval);
     }
     Ok(())
 }
@@ -583,5 +592,27 @@ mod tests {
         assert!(frames.load(Ordering::Relaxed) >= 1);
         let (w, h) = *size.lock().unwrap();
         assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn next_slot_deadline_stays_locked_to_60_and_90_fps() {
+        let origin = Instant::now();
+        let interval90 = Duration::from_nanos((1_000_000_000u64 + 45) / 90);
+        let mut tick = 0u64;
+        // Small overrun (0.5 ms late) keeps the next slot at 11.111 ms instead of double-bumping.
+        let d1 = next_slot_deadline(origin, &mut tick, 90, origin + Duration::from_micros(500), interval90);
+        assert_eq!(tick, 1);
+        assert_eq!(d1.duration_since(origin), Duration::from_nanos(1_000_000_000 / 90));
+        // Advance 90 frames on time and confirm zero cumulative drift at 1 second.
+        let mut last = d1;
+        for _ in 1..90 {
+            last = next_slot_deadline(origin, &mut tick, 90, last, interval90);
+        }
+        assert_eq!(tick, 90);
+        assert_eq!(last.duration_since(origin), Duration::from_secs(1));
+        // Large stall (> 0.5 interval behind) skips straight to the next future slot.
+        let jumped = next_slot_deadline(origin, &mut tick, 90, origin + Duration::from_millis(1200), interval90);
+        assert!(jumped > origin + Duration::from_millis(1200));
+        assert!(jumped <= origin + Duration::from_millis(1200) + interval90);
     }
 }

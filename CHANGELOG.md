@@ -2,6 +2,21 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.5.2] - 2026-12-22
+
+### Fixed
+
+- Fixed an access violation in the AMD AMF encoder caused by unloading `amfrt64.dll` before terminating and releasing the AMF component and context.
+- Added VBV buffer size, HRD enforcement, and disabled filler data on AMD AMF VBR encoding, plus a low-latency fallback when the Fast preset rejects ultra-low-latency mode.
+- Fixed an AMF `in_flight_count` leak when output extraction returns no packet, and increased AMF async depth from 4 to 6.
+- Drained and released idle replay encoders before restarting sessions on settings changes so two hardware encoders do not overlap.
+- Replaced the DXGI desktop duplication retry loop with rational deadline pacing, a 2 ms wake margin, and a bounded frame wait interval.
+- Replaced constant-frame-rate keepalive injection with a drift-free rational slot grid to eliminate duplicate burst pairs and hold exact target frame rates.
+
+### Added
+
+- Added `fps=N` support to `--selftest` for testing custom frame rates from the CLI.
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed

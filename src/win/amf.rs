@@ -26,7 +26,7 @@ use crate::config::{EncoderPreset, RateControl, VideoCodec};
 use crate::media::Packet;
 
 const AMD_VENDOR_ID: u32 = 0x1002;
-const ASYNC_DEPTH: usize = 4;
+const ASYNC_DEPTH: usize = 6;
 
 const AMF_OK: i32 = 0;
 const AMF_EOF: i32 = 23;
@@ -364,11 +364,10 @@ impl Drop for ContextTerminateGuard {
 }
 
 pub struct AmfEncoder {
-    _runtime: AmfRuntime,
-    context: AmfPtr,
-    component: AmfPtr,
-    textures: Vec<ID3D11Texture2D>,
+    component: Option<AmfPtr>,
     ready_outputs: VecDeque<Packet>,
+    textures: Vec<ID3D11Texture2D>,
+    context: Option<AmfPtr>,
     in_flight_count: usize,
     input_ready_emitted: bool,
     draining: bool,
@@ -381,7 +380,10 @@ pub struct AmfEncoder {
     nominal_bitrate: u32,
     output_media_type: Option<IMFMediaType>,
     pub name: String,
+    // Keep the D3D11 device alive until AMF objects are released, and keep
+    // amfrt64.dll loaded last so Drop never calls Release into unmapped code.
     _device: ID3D11Device,
+    _runtime: AmfRuntime,
 }
 
 unsafe impl Send for AmfEncoder {}
@@ -427,30 +429,17 @@ impl AmfEncoder {
 
         let mut ctx_guard = ContextTerminateGuard(Some(context));
         let ctx_ptr = ctx_guard.0.as_ref().unwrap().as_ptr();
-        let component_id = component_id_for(codec);
-        let mut comp_raw = ptr::null_mut();
-        let res = unsafe {
-            ((*factory.vtbl).create_component)(
-                runtime.factory,
-                ctx_ptr,
-                component_id.as_ptr(),
-                &mut comp_raw,
-            )
-        };
-        if res != AMF_OK {
-            return Err(format!("AMF CreateComponent({}) failed ({res})", codec.label()));
-        }
-        let component = unsafe { AmfPtr::from_raw(comp_raw) }.ok_or("AMF CreateComponent returned null")?;
-
         let gop_frames = fps.max(1) * gop_seconds.clamp(1, 2);
-        configure_component(component.as_ptr(), codec, size, fps.max(1), gop_frames, rate_control, preset)?;
-
-        let comp_vtbl = unsafe { &*(*(component.as_ptr() as *const AmfComponent)).vtbl };
-        let res = unsafe { (comp_vtbl.init)(component.as_ptr(), AMF_SURFACE_NV12, size.0 as i32, size.1 as i32) };
-        if res != AMF_OK {
-            let _ = unsafe { (comp_vtbl.terminate)(component.as_ptr()) };
-            return Err(format!("AMFComponent::Init({}) failed ({res})", codec.label()));
-        }
+        let component = open_and_init_component(
+            runtime.factory,
+            ctx_ptr,
+            codec,
+            size,
+            fps.max(1),
+            gop_frames,
+            rate_control,
+            preset,
+        )?;
 
         let nominal_bitrate = match rate_control {
             RateControl::Vbr { bitrate_bps } => bitrate_bps,
@@ -492,11 +481,10 @@ impl AmfEncoder {
 
         let context = ctx_guard.0.take().expect("context guard active");
         Ok(Self {
-            _runtime: runtime,
-            context,
-            component,
-            textures: Vec::new(),
+            component: Some(component),
             ready_outputs: VecDeque::new(),
+            textures: Vec::new(),
+            context: Some(context),
             in_flight_count: 0,
             input_ready_emitted: false,
             draining: false,
@@ -510,7 +498,16 @@ impl AmfEncoder {
             output_media_type,
             name: format!("AMD AMF ({})", preset.label()),
             _device: device.clone(),
+            _runtime: runtime,
         })
+    }
+
+    fn component_ptr(&self) -> *mut c_void {
+        self.component.as_ref().expect("AMF component active").as_ptr()
+    }
+
+    fn context_ptr(&self) -> *mut c_void {
+        self.context.as_ref().expect("AMF context active").as_ptr()
     }
 
     pub fn bind_textures(&mut self, textures: &[ID3D11Texture2D]) -> Result<(), String> {
@@ -575,11 +572,12 @@ impl AmfEncoder {
         let tex = self.textures.get(slot).ok_or("AMF input texture slot out of range")?;
 
         // Wrap per submission so CFR/keepalive repeats get isolated PTS/property bags.
-        let ctx_vtbl = unsafe { &*(*(self.context.as_ptr() as *const AmfContext)).vtbl };
+        let ctx_ptr = self.context_ptr();
+        let ctx_vtbl = unsafe { &*(*(ctx_ptr as *const AmfContext)).vtbl };
         let mut surf_raw = ptr::null_mut();
         let res = unsafe {
             (ctx_vtbl.create_surface_from_dx11_native)(
-                self.context.as_ptr(),
+                ctx_ptr,
                 tex.as_raw(),
                 &mut surf_raw,
                 ptr::null_mut(),
@@ -615,10 +613,11 @@ impl AmfEncoder {
             }
         }
 
-        let comp_vtbl = unsafe { &*(*(self.component.as_ptr() as *const AmfComponent)).vtbl };
+        let comp_ptr = self.component_ptr();
+        let comp_vtbl = unsafe { &*(*(comp_ptr as *const AmfComponent)).vtbl };
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let res = unsafe { (comp_vtbl.submit_input)(self.component.as_ptr(), surface.as_ptr()) };
+            let res = unsafe { (comp_vtbl.submit_input)(comp_ptr, surface.as_ptr()) };
             match res {
                 AMF_OK | AMF_NEED_MORE_INPUT => {
                     self.in_flight_count += 1;
@@ -657,10 +656,11 @@ impl AmfEncoder {
     }
 
     fn try_send_drain(&mut self) -> Result<(), String> {
-        let comp_vtbl = unsafe { &*(*(self.component.as_ptr() as *const AmfComponent)).vtbl };
+        let comp_ptr = self.component_ptr();
+        let comp_vtbl = unsafe { &*(*(comp_ptr as *const AmfComponent)).vtbl };
         let deadline = Instant::now() + Duration::from_secs(2);
         while !self.drain_sent {
-            let res = unsafe { (comp_vtbl.drain)(self.component.as_ptr()) };
+            let res = unsafe { (comp_vtbl.drain)(comp_ptr) };
             match res {
                 AMF_OK => self.drain_sent = true,
                 AMF_INPUT_FULL => {
@@ -677,17 +677,18 @@ impl AmfEncoder {
     }
 
     fn poll_outputs(&mut self) -> Result<(), String> {
-        let comp_vtbl = unsafe { &*(*(self.component.as_ptr() as *const AmfComponent)).vtbl };
+        let comp_ptr = self.component_ptr();
+        let comp_vtbl = unsafe { &*(*(comp_ptr as *const AmfComponent)).vtbl };
         loop {
             let mut out_raw = ptr::null_mut();
-            let res = unsafe { (comp_vtbl.query_output)(self.component.as_ptr(), &mut out_raw) };
+            let res = unsafe { (comp_vtbl.query_output)(comp_ptr, &mut out_raw) };
             match res {
                 AMF_OK => {
                     let Some(out_ptr) = (unsafe { AmfPtr::from_raw(out_raw) }) else {
                         continue;
                     };
+                    self.in_flight_count = self.in_flight_count.saturating_sub(1);
                     if let Some(pkt) = self.extract_packet(&out_ptr)? {
-                        self.in_flight_count = self.in_flight_count.saturating_sub(1);
                         self.ready_outputs.push_back(pkt);
                     }
                 }
@@ -749,12 +750,18 @@ impl AmfEncoder {
 
 impl Drop for AmfEncoder {
     fn drop(&mut self) {
-        let comp_vtbl = unsafe { &*(*(self.component.as_ptr() as *const AmfComponent)).vtbl };
-        let _ = unsafe { (comp_vtbl.terminate)(self.component.as_ptr()) };
+        if let Some(component) = self.component.take() {
+            let comp_vtbl = unsafe { &*(*(component.as_ptr() as *const AmfComponent)).vtbl };
+            let _ = unsafe { (comp_vtbl.terminate)(component.as_ptr()) };
+            drop(component);
+        }
         self.ready_outputs.clear();
         self.textures.clear();
-        let ctx_vtbl = unsafe { &*(*(self.context.as_ptr() as *const AmfContext)).vtbl };
-        let _ = unsafe { (ctx_vtbl.terminate)(self.context.as_ptr()) };
+        if let Some(context) = self.context.take() {
+            let ctx_vtbl = unsafe { &*(*(context.as_ptr() as *const AmfContext)).vtbl };
+            let _ = unsafe { (ctx_vtbl.terminate)(context.as_ptr()) };
+            drop(context);
+        }
     }
 }
 
@@ -837,6 +844,62 @@ fn set_prop_opt(comp: *mut c_void, name: windows::core::PCWSTR, val: AmfVariantS
     let _ = unsafe { (vtbl.set_property)(comp, name.as_ptr(), val) };
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_and_init_component(
+    factory_ptr: *mut c_void,
+    ctx_ptr: *mut c_void,
+    codec: VideoCodec,
+    size: (u32, u32),
+    fps: u32,
+    gop_frames: u32,
+    rate_control: RateControl,
+    preset: EncoderPreset,
+) -> Result<AmfPtr, String> {
+    let attempts: &[bool] = if preset == EncoderPreset::Fast { &[true, false] } else { &[false] };
+    let mut last_err = String::new();
+    for &ultra_low_latency in attempts {
+        let factory = unsafe { &*(factory_ptr as *const AmfFactory) };
+        let component_id = component_id_for(codec);
+        let mut comp_raw = ptr::null_mut();
+        let res = unsafe {
+            ((*factory.vtbl).create_component)(
+                factory_ptr,
+                ctx_ptr,
+                component_id.as_ptr(),
+                &mut comp_raw,
+            )
+        };
+        if res != AMF_OK {
+            return Err(format!("AMF CreateComponent({}) failed ({res})", codec.label()));
+        }
+        let component = unsafe { AmfPtr::from_raw(comp_raw) }.ok_or("AMF CreateComponent returned null")?;
+        let comp_vtbl = unsafe { &*(*(component.as_ptr() as *const AmfComponent)).vtbl };
+        let cfg = configure_component(
+            component.as_ptr(),
+            codec,
+            size,
+            fps,
+            gop_frames,
+            rate_control,
+            preset,
+            ultra_low_latency,
+        );
+        if let Err(e) = cfg {
+            let _ = unsafe { (comp_vtbl.terminate)(component.as_ptr()) };
+            last_err = e;
+            continue;
+        }
+        let res = unsafe { (comp_vtbl.init)(component.as_ptr(), AMF_SURFACE_NV12, size.0 as i32, size.1 as i32) };
+        if res == AMF_OK {
+            return Ok(component);
+        }
+        let _ = unsafe { (comp_vtbl.terminate)(component.as_ptr()) };
+        last_err = format!("AMFComponent::Init({}) failed ({res})", codec.label());
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn configure_component(
     comp: *mut c_void,
     codec: VideoCodec,
@@ -845,10 +908,11 @@ fn configure_component(
     gop_frames: u32,
     rc: RateControl,
     preset: EncoderPreset,
+    ultra_low_latency: bool,
 ) -> Result<(), String> {
     match codec {
         VideoCodec::H264 => {
-            let usage = if preset == EncoderPreset::Fast { 1 } else { 2 };
+            let usage = if ultra_low_latency { 1 } else { 2 };
             // Usage resets component defaults so it must be configured first.
             set_prop(comp, w!("Usage"), AmfVariantStruct::from_i64(usage))?;
             let qpreset = match preset {
@@ -875,6 +939,9 @@ fn configure_component(
                     set_prop(comp, w!("RateControlMethod"), AmfVariantStruct::from_i64(2))?;
                     set_prop(comp, w!("TargetBitrate"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)))?;
                     set_prop_opt(comp, w!("PeakBitrate"), AmfVariantStruct::from_i64(i64::from(peak)));
+                    set_prop_opt(comp, w!("VBVBufferSize"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)));
+                    set_prop_opt(comp, w!("EnforceHRD"), AmfVariantStruct::from_bool(true));
+                    set_prop_opt(comp, w!("FillData"), AmfVariantStruct::from_bool(false));
                     set_prop_opt(comp, w!("EnableVBAQ"), AmfVariantStruct::from_bool(true));
                 }
                 RateControl::Cqp { qp, .. } => {
@@ -887,7 +954,7 @@ fn configure_component(
             }
         }
         VideoCodec::HEVC => {
-            let usage = if preset == EncoderPreset::Fast { 1 } else { 2 };
+            let usage = if ultra_low_latency { 1 } else { 2 };
             set_prop(comp, w!("HevcUsage"), AmfVariantStruct::from_i64(usage))?;
             let qpreset = match preset {
                 EncoderPreset::Fast => 10,
@@ -909,6 +976,9 @@ fn configure_component(
                     set_prop(comp, w!("HevcRateControlMethod"), AmfVariantStruct::from_i64(2))?;
                     set_prop(comp, w!("HevcTargetBitrate"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)))?;
                     set_prop_opt(comp, w!("HevcPeakBitrate"), AmfVariantStruct::from_i64(i64::from(peak)));
+                    set_prop_opt(comp, w!("HevcVBVBufferSize"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)));
+                    set_prop_opt(comp, w!("HevcEnforceHRD"), AmfVariantStruct::from_bool(true));
+                    set_prop_opt(comp, w!("HevcFillerDataEnable"), AmfVariantStruct::from_bool(false));
                     set_prop_opt(comp, w!("HevcEnableVBAQ"), AmfVariantStruct::from_bool(true));
                 }
                 RateControl::Cqp { qp, .. } => {
@@ -922,7 +992,7 @@ fn configure_component(
         }
         VideoCodec::AV1 => {
             // AV1 reverses ultra-low-latency (2) and low-latency (1) relative to H.264/HEVC.
-            let usage = if preset == EncoderPreset::Fast { 2 } else { 1 };
+            let usage = if ultra_low_latency { 2 } else { 1 };
             set_prop(comp, w!("Av1Usage"), AmfVariantStruct::from_i64(usage))?;
             let qpreset = match preset {
                 EncoderPreset::Fast => 100,
@@ -944,6 +1014,9 @@ fn configure_component(
                     set_prop(comp, w!("Av1RateControlMethod"), AmfVariantStruct::from_i64(2))?;
                     set_prop(comp, w!("Av1TargetBitrate"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)))?;
                     set_prop_opt(comp, w!("Av1PeakBitrate"), AmfVariantStruct::from_i64(i64::from(peak)));
+                    set_prop_opt(comp, w!("Av1VBVBufferSize"), AmfVariantStruct::from_i64(i64::from(bitrate_bps)));
+                    set_prop_opt(comp, w!("Av1EnforceHRD"), AmfVariantStruct::from_bool(true));
+                    set_prop_opt(comp, w!("Av1FillerData"), AmfVariantStruct::from_bool(false));
                     set_prop_opt(comp, w!("Av1AQMode"), AmfVariantStruct::from_i64(1));
                 }
                 RateControl::Cqp { qp, .. } => {

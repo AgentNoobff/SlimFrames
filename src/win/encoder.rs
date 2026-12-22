@@ -347,9 +347,11 @@ impl Inner {
         let mut queue = self.queue.lock().unwrap();
         // Keep the large surface pool for hardware references. Only supersede
         // unsubmitted frames, never a surface owned by a codec or keepalive.
-        // Absorb short driver stalls without immediately discarding images.
-        // Leave at least 16 surfaces for codec references and keepalive.
-        if self.game_priority && !self.cfr && queue.frames.len() >= 8 {
+        if self.cfr {
+            // Keep only the newest pending frame so CFR encodes fresh pictures
+            // on its tick grid without draining the surface ring.
+            queue.frames.clear();
+        } else if self.game_priority && queue.frames.len() >= 8 {
             queue.frames.pop_front();
             self.lagged.fetch_add(1, Ordering::Relaxed);
         }
@@ -1352,26 +1354,157 @@ impl FrameQueue {
         self.last_slot = Some(frame.1);
         Some(frame)
     }
+
+    fn take_latest(&mut self) -> Option<(i64, usize)> {
+        let frame = self.frames.pop_back()?;
+        self.frames.clear();
+        self.last_slot = Some(frame.1);
+        Some(frame)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CfrSlot {
+    pts: i64,
+    duration: i64,
+    deadline: Instant,
+}
+
+/// Drift-free rational slot grid used when constant frame rate output is enabled.
+struct CfrGrid {
+    origin: Instant,
+    base_pts: i64,
+    fps: u64,
+    interval: Duration,
+    grace: Duration,
+    next_index: u64,
+}
+
+impl CfrGrid {
+    fn new(origin: Instant, base_pts: i64, fps: u64) -> Self {
+        let fps = fps.max(1);
+        let interval = Duration::from_nanos((1_000_000_000u64 + fps / 2) / fps);
+        let grace = Duration::from_millis(2).min(interval / 5);
+        Self { origin, base_pts, fps, interval, grace, next_index: 0 }
+    }
+
+    fn reanchor(&mut self, origin: Instant, base_pts: i64) {
+        self.origin = origin;
+        self.base_pts = base_pts;
+        self.next_index = 0;
+    }
+
+    fn slot_pts(&self, index: u64) -> i64 {
+        self.base_pts + (index as u128 * TICKS_PER_SECOND as u128 / self.fps as u128) as i64
+    }
+
+    fn slot_deadline(&self, index: u64) -> Instant {
+        self.origin + Duration::from_nanos((index as u128 * 1_000_000_000u128 / self.fps as u128) as u64)
+    }
+
+    fn peek(&self) -> CfrSlot {
+        let pts = self.slot_pts(self.next_index);
+        let next_pts = self.slot_pts(self.next_index + 1);
+        let duration = (next_pts - pts).max(1);
+        let deadline = self.slot_deadline(self.next_index);
+        CfrSlot { pts, duration, deadline }
+    }
+
+    fn advance(&mut self) -> CfrSlot {
+        let slot = self.peek();
+        self.next_index += 1;
+        slot
+    }
 }
 
 enum FrameAction {
-    Push(i64, usize),
+    Push(i64, i64, usize),
     Stop,
     CheckEvents,
 }
 
-fn keepalive_interval(inner: &Inner) -> Duration {
-    if inner.cfr {
-        Duration::from_nanos(1_000_000_000 / inner.fps.max(1)).max(Duration::from_millis(1))
-    } else {
-        VFR_KEEPALIVE
+fn poll_or_wait_cfr(inner: &Inner, grid: &mut Option<CfrGrid>) -> FrameAction {
+    let mut queue = inner.queue.lock().unwrap();
+    if grid.is_none() {
+        if let Some((_, slot)) = queue.take_latest() {
+            let now = Instant::now();
+            let base_pts = clock_ticks(inner.clock.elapsed());
+            let mut new_grid = CfrGrid::new(now, base_pts, inner.fps);
+            let tick = new_grid.advance();
+            *grid = Some(new_grid);
+            return FrameAction::Push(tick.pts, tick.duration, slot);
+        }
+        if inner.stop.load(Ordering::Acquire) {
+            return FrameAction::Stop;
+        }
+        let wait = if queue.in_flight.is_empty() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(2)
+        };
+        let (mut queue, _) = inner.queued.wait_timeout(queue, wait).unwrap();
+        if let Some((_, slot)) = queue.take_latest() {
+            let now = Instant::now();
+            let base_pts = clock_ticks(inner.clock.elapsed());
+            let mut new_grid = CfrGrid::new(now, base_pts, inner.fps);
+            let tick = new_grid.advance();
+            *grid = Some(new_grid);
+            return FrameAction::Push(tick.pts, tick.duration, slot);
+        }
+        if inner.stop.load(Ordering::Acquire) {
+            return FrameAction::Stop;
+        }
+        return FrameAction::CheckEvents;
     }
+
+    let g = grid.as_mut().unwrap();
+    if inner.stop.load(Ordering::Acquire) {
+        return FrameAction::Stop;
+    }
+    let now = Instant::now();
+    let mut peek = g.peek();
+    // Re-anchor after a long stall instead of emitting a catch-up burst of duplicates.
+    if now > peek.deadline + Duration::from_millis(250).max(g.interval * 4) {
+        g.reanchor(now, clock_ticks(inner.clock.elapsed()));
+        peek = g.peek();
+    }
+
+    let emit_ready = now >= peek.deadline && (!queue.frames.is_empty() || now >= peek.deadline + g.grace);
+    if emit_ready {
+        let frame_slot = queue.take_latest().map(|(_, s)| s).or(queue.last_slot);
+        if let Some(slot) = frame_slot {
+            let tick = g.advance();
+            return FrameAction::Push(tick.pts, tick.duration, slot);
+        }
+        let _ = g.advance();
+        return FrameAction::CheckEvents;
+    }
+
+    let wait_until = if now < peek.deadline { peek.deadline } else { peek.deadline + g.grace };
+    let wait = if queue.in_flight.is_empty() {
+        wait_until.saturating_duration_since(now)
+    } else {
+        wait_until.saturating_duration_since(now).min(Duration::from_millis(2))
+    };
+    let (mut queue, _) = inner.queued.wait_timeout(queue, wait).unwrap();
+    if inner.stop.load(Ordering::Acquire) {
+        return FrameAction::Stop;
+    }
+    let wake = Instant::now();
+    if wake >= peek.deadline && (!queue.frames.is_empty() || wake >= peek.deadline + g.grace) {
+        let frame_slot = queue.take_latest().map(|(_, s)| s).or(queue.last_slot);
+        if let Some(slot) = frame_slot {
+            let tick = g.advance();
+            return FrameAction::Push(tick.pts, tick.duration, slot);
+        }
+    }
+    FrameAction::CheckEvents
 }
 
-fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameAction {
+fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant, default_duration: i64) -> FrameAction {
     let mut queue = inner.queue.lock().unwrap();
     if let Some((pts, slot)) = queue.take() {
-        return FrameAction::Push(pts, slot);
+        return FrameAction::Push(pts, default_duration, slot);
     }
     if inner.stop.load(Ordering::Acquire) {
         return FrameAction::Stop;
@@ -1379,9 +1512,9 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
     let now = Instant::now();
     if now >= *keepalive_deadline {
         if let Some(slot) = queue.last_slot {
-            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), slot);
+            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), default_duration, slot);
         }
-        *keepalive_deadline = now + keepalive_interval(inner);
+        *keepalive_deadline = now + VFR_KEEPALIVE;
     }
     let wait = if queue.in_flight.is_empty() {
         keepalive_deadline.saturating_duration_since(now)
@@ -1391,7 +1524,7 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
     };
     let (mut queue, result) = inner.queued.wait_timeout(queue, wait).unwrap();
     if let Some((pts, slot)) = queue.take() {
-        return FrameAction::Push(pts, slot);
+        return FrameAction::Push(pts, default_duration, slot);
     }
     if inner.stop.load(Ordering::Acquire) {
         return FrameAction::Stop;
@@ -1401,9 +1534,9 @@ fn poll_or_wait_frame(inner: &Inner, keepalive_deadline: &mut Instant) -> FrameA
     }
     if result.timed_out() {
         if let Some(slot) = queue.last_slot {
-            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), slot);
+            return FrameAction::Push(clock_ticks(inner.clock.elapsed()), default_duration, slot);
         }
-        *keepalive_deadline = Instant::now() + keepalive_interval(inner);
+        *keepalive_deadline = Instant::now() + VFR_KEEPALIVE;
     }
     FrameAction::CheckEvents
 }
@@ -1415,13 +1548,14 @@ fn encode_video(inner: &Inner, video: Com<HardwareVideoEncoder>) {
     inner.clock.restart();
     inner.started.store(true, Ordering::Release);
     let fps = inner.fps as i64;
-    let duration = TICKS_PER_SECOND / fps;
+    let default_duration = TICKS_PER_SECOND / fps;
     let gop_ticks = inner.gop_seconds as i64 * TICKS_PER_SECOND;
     let mut last_pushed_pts: Option<i64> = None;
     let mut last_keyframe_push_pts: Option<i64> = None;
     let mut draining = false;
     let mut need_input = false;
-    let mut keepalive_deadline = Instant::now() + keepalive_interval(inner);
+    let mut keepalive_deadline = Instant::now() + VFR_KEEPALIVE;
+    let mut cfr_grid: Option<CfrGrid> = None;
     loop {
         loop {
             let ev = if !need_input || draining {
@@ -1466,8 +1600,13 @@ fn encode_video(inner: &Inner, video: Com<HardwareVideoEncoder>) {
             continue;
         }
 
-        match poll_or_wait_frame(inner, &mut keepalive_deadline) {
-            FrameAction::Push(raw_pts, slot) => {
+        let action = if inner.cfr {
+            poll_or_wait_cfr(inner, &mut cfr_grid)
+        } else {
+            poll_or_wait_frame(inner, &mut keepalive_deadline, default_duration)
+        };
+        match action {
+            FrameAction::Push(raw_pts, duration, slot) => {
                 let pts = raw_pts.max(last_pushed_pts.map_or(0, |p| p + 1));
                 let gop_due = last_keyframe_push_pts.is_none_or(|last| pts - last >= gop_ticks);
                 let requested = inner.output.lock().unwrap().take_keyframe_request();
@@ -1484,7 +1623,9 @@ fn encode_video(inner: &Inner, video: Com<HardwareVideoEncoder>) {
                 last_pushed_pts = Some(pts);
                 inner.encoded.fetch_add(1, Ordering::Relaxed);
                 need_input = false;
-                keepalive_deadline = Instant::now() + keepalive_interval(inner);
+                if !inner.cfr {
+                    keepalive_deadline = Instant::now() + VFR_KEEPALIVE;
+                }
             }
             FrameAction::Stop => {
                 draining = true;
@@ -1680,6 +1821,14 @@ mod tests {
         // Popping the second s0 frees s0 completely.
         assert_eq!(q.in_flight.pop_front(), Some(s0));
         assert_eq!(q.free_slot(), Some(s0));
+        // take_latest returns the newest frame, clears older entries, and updates last_slot.
+        let mut latest_q = FrameQueue::default();
+        latest_q.frames.push_back((10, 1));
+        latest_q.frames.push_back((20, 2));
+        latest_q.frames.push_back((30, 3));
+        assert_eq!(latest_q.take_latest(), Some((30, 3)));
+        assert!(latest_q.frames.is_empty());
+        assert_eq!(latest_q.last_slot, Some(3));
     }
 
     #[test]
@@ -1703,6 +1852,40 @@ mod tests {
         assert!(jitter.accept(true, 0));
         assert!(jitter.accept(true, 187_000));
         assert!(jitter.accept(true, 333_333));
+        // 90 fps target must accept ~90 frames from a 240 Hz stream.
+        let mut gate90 = FrameThrottle::new(90);
+        assert!(gate90.accept(true, 0));
+        let mut accepted90 = 0;
+        for i in 1..=240 {
+            let pts = i * TICKS_PER_SECOND / 240;
+            if gate90.accept(true, pts) {
+                accepted90 += 1;
+            }
+        }
+        assert!((88..=90).contains(&accepted90), "expected ~90 frames in 1s, got {accepted90}");
+    }
+
+    #[test]
+    fn cfr_grid_produces_exact_60_and_90_fps_without_drift_or_bursts() {
+        let origin = Instant::now();
+        for fps in [60u64, 90, 120] {
+            let mut grid = CfrGrid::new(origin, 0, fps);
+            let mut total = 0i64;
+            let expected_min = TICKS_PER_SECOND / fps as i64;
+            let expected_max = expected_min + 1;
+            for i in 0..fps {
+                let slot = grid.advance();
+                assert!(
+                    (expected_min..=expected_max).contains(&slot.duration),
+                    "fps={fps} frame={i} bad duration {}",
+                    slot.duration
+                );
+                assert_eq!(slot.pts, total);
+                total += slot.duration;
+            }
+            assert_eq!(total, TICKS_PER_SECOND, "fps={fps} drifted over 1s");
+            assert_eq!(grid.peek().pts, TICKS_PER_SECOND);
+        }
     }
 
     #[test]

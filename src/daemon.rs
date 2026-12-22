@@ -999,9 +999,10 @@ impl Daemon {
             return;
         };
         let (encoder, _) = stop_session_io(session, _audio, _mixer);
-        if let Some(encoder) = encoder {
+        // Drain and release the hardware encoder before a settings restart opens the next one.
+        if let Some(file) = encoder.and_then(Encoder::finish) {
             self.spawn_job(move || {
-                let _ = encoder.finish().map(PendingFile::finish);
+                let _ = file.finish();
             });
         }
     }

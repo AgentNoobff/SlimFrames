@@ -57,6 +57,11 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let pause = args.iter().any(|a| a == "pause");
     let replay = args.iter().any(|a| a == "replay");
     let cfr = args.iter().any(|a| a == "cfr");
+    let fps = args
+        .iter()
+        .find_map(|a| a.strip_prefix("fps=").and_then(|n| n.parse::<u32>().ok()))
+        .map(|n| n.clamp(1, 240))
+        .unwrap_or(60);
     let region = args.iter().any(|a| a == "region").then_some(config::Region { x: 480, y: 270, width: 960, height: 540 });
     let resolution = if args.iter().any(|a| a == "720") { config::Resolution::P720 } else { config::Resolution::P1080 };
     let codec = if args.iter().any(|a| a == "av1") {
@@ -141,7 +146,7 @@ fn selftest(args: &[String]) -> Result<(), String> {
     let session = capture::Session::start(
         capture::SessionOptions {
             source: source.id,
-            fps: 60,
+            fps,
             cursor,
             cfr,
             game_priority: true,
