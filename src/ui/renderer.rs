@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -113,6 +114,7 @@ pub struct Renderer {
     formats: TextFormats,
     layouts: RefCell<LayoutCache>,
     icons: HashMap<isize, Option<ID2D1Bitmap1>>,
+    thumbs: HashMap<PathBuf, Option<ID2D1Bitmap1>>,
     pub size_px: (u32, u32),
     pub dpi: f32,
 }
@@ -191,6 +193,7 @@ impl Renderer {
             formats,
             layouts: RefCell::default(),
             icons: HashMap::new(),
+            thumbs: HashMap::new(),
             size_px: (width_px.max(1), height_px.max(1)),
             dpi: dpi.max(96.0),
         };
@@ -422,6 +425,38 @@ impl Renderer {
 
     pub fn clear_icons(&mut self) {
         self.icons.clear();
+    }
+
+    pub fn has_thumb(&self, path: &Path) -> bool {
+        self.thumbs.contains_key(path)
+    }
+
+    pub fn get_thumb(&self, path: &Path) -> Option<&ID2D1Bitmap1> {
+        self.thumbs.get(path).and_then(|o| o.as_ref())
+    }
+
+    pub fn insert_thumb(&mut self, path: PathBuf, bgra: Option<(u32, u32, Vec<u8>)>) {
+        if self.thumbs.len() >= 64 {
+            self.thumbs.clear();
+        }
+        let bmp = bgra.and_then(|(w, h, bytes)| {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            unsafe {
+                self.ctx
+                    .CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bytes.as_ptr().cast()), w * 4, &props)
+            }
+            .ok()
+        });
+        self.thumbs.insert(path, bmp);
     }
 
     pub fn draw_bitmap(&self, bmp: &ID2D1Bitmap1, rect: D2D_RECT_F) {

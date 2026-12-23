@@ -656,6 +656,138 @@ fn register_aumid(aumid: &str, display_name: &str) {
     }
 }
 
+fn quoted_exe_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+            return false;
+        };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+fn copy_exe_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    if same_path(src, dst) || files_identical(src, dst) {
+        return Ok(());
+    }
+    let dir = dst.parent().ok_or("missing install directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create install folder: {e}"))?;
+
+    let tmp = dst.with_extension("exe.new");
+    let old = dst.with_extension("exe.old");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(src, &tmp).map_err(|e| format!("copy executable: {e}"))?;
+
+    let moved_old = if dst.exists() {
+        let _ = std::fs::remove_file(&old);
+        match std::fs::rename(dst, &old) {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("replace existing executable: {e}"));
+            }
+        }
+    } else {
+        false
+    };
+
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        if moved_old && !dst.exists() {
+            let _ = std::fs::rename(&old, dst);
+        }
+        return Err(format!("finalize executable: {e}"));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SlimFrames`.
+pub fn register_startup(exe: &Path) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::w;
+
+    let cmd = quoted_exe_command(exe);
+    let wide: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_err() {
+        return Err(format!("open startup registry key: {}", status.0));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+    let write_res = unsafe { RegSetValueExW(hkey, w!("SlimFrames"), Some(0), REG_SZ, Some(bytes)) };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if write_res.is_err() {
+        return Err(format!("write startup registry value: {}", write_res.0));
+    }
+    Ok(())
+}
+
+/// Copies the executable to `%LOCALAPPDATA%\slimframes\slimframes.exe` (unless portable)
+/// and registers it under the current user's Windows Startup Run key.
+pub fn install_and_register_startup(portable: bool) -> Result<PathBuf, String> {
+    if cfg!(test) {
+        return Ok(PathBuf::from("slimframes.exe"));
+    }
+    let current = std::env::current_exe().map_err(|e| format!("locate current exe: {e}"))?;
+    let target = if portable {
+        current.clone()
+    } else {
+        dirs::data_local_dir()
+            .ok_or("local app data folder unavailable")?
+            .join("slimframes")
+            .join("slimframes.exe")
+    };
+    if !portable {
+        copy_exe_atomic(&current, &target)?;
+    }
+    register_startup(&target)?;
+    Ok(target)
+}
+
 fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -717,5 +849,13 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn startup_command_quotes_executable_path() {
+        assert_eq!(
+            quoted_exe_command(Path::new(r"C:\Users\me\AppData\Local\slimframes\slimframes.exe")),
+            r#""C:\Users\me\AppData\Local\slimframes\slimframes.exe""#
+        );
     }
 }

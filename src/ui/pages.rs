@@ -1,4 +1,4 @@
-//! Settings layout, 6 flowstate categories, search view, and adaptive setting cards.
+//! Settings layout, settings categories, search view, and adaptive setting cards.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -28,6 +28,7 @@ pub enum SourceTabMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
+    Uploads,
     OutputFolder,
     AutoReplay,
     ReplaySeconds,
@@ -63,6 +64,7 @@ pub enum SettingItem {
 impl SettingItem {
     pub fn tab(self) -> NavTab {
         match self {
+            Self::Uploads => NavTab::Uploads,
             Self::OutputFolder
             | Self::AutoReplay
             | Self::ReplaySeconds
@@ -92,6 +94,7 @@ impl SettingItem {
 
     fn search_haystack(self) -> &'static str {
         match self {
+            Self::Uploads => "auto upload uploads savedly scuttled okfile catbox gofile filebin tmpfiles pixelvault s3 r2 provider share link clipboard history clips services",
             Self::OutputFolder => "save output folder directory path videos output_dir",
             Self::AutoReplay => "auto start instant replay launch startup auto_replay",
             Self::ReplaySeconds => "replay buffer seconds duration length ram memory replay_seconds",
@@ -168,6 +171,7 @@ const HOTKEYS_ITEMS: [SettingItem; 2] = [SettingItem::Hotkeys, SettingItem::Hotk
 
 pub fn items_for_tab(tab: NavTab) -> &'static [SettingItem] {
     match tab {
+        NavTab::Uploads => &[SettingItem::Uploads],
         NavTab::General => &GENERAL_ITEMS,
         NavTab::Source => &SOURCE_ITEMS,
         NavTab::Video => &VIDEO_ITEMS,
@@ -184,6 +188,7 @@ pub fn search_items(query: &str) -> Vec<SettingItem> {
     }
     let words: Vec<&str> = q.split_whitespace().collect();
     [
+        items_for_tab(NavTab::Uploads),
         GENERAL_ITEMS.as_slice(),
         SOURCE_ITEMS.as_slice(),
         VIDEO_ITEMS.as_slice(),
@@ -202,6 +207,8 @@ pub fn search_items(query: &str) -> Vec<SettingItem> {
 }
 
 pub struct PageView<'a> {
+    pub sharing: &'a super::sharing::Panel,
+    pub uploads: &'a [crate::uploads::Row],
     pub config: &'a Config,
     pub probe_report: &'a EncoderProbeReport,
     pub recording_locked: bool,
@@ -377,7 +384,7 @@ pub fn render_ui(r: &mut Renderer, p: &Palette, view: &PageView<'_>) -> LayoutRe
         );
         clip_top += 48.0;
     }
-    if view.recording_locked {
+    if view.recording_locked && view.active_tab != NavTab::Uploads {
         let warn_r = rect(content_x, clip_top, content_w, 30.0);
         r.fill_round(warn_r, 6.0, p.warning_bg);
         r.draw_text(
@@ -509,6 +516,7 @@ fn draw_setting_item(
     let unlocked = !v.recording_locked;
 
     match item {
+        SettingItem::Uploads => super::sharing::draw(r, p, v, origin, hits, next_id, focused_rect),
         SettingItem::OutputFolder => {
             let h = measure_setting_card_height(r, w, "Save Folder", "Where saved replay clips and recordings are stored.", 180.0) + 38.0;
             let card = rect(x, y, w, h);
@@ -1263,17 +1271,17 @@ fn draw_setting_item(
                 rect(x + 16.0, y + 35.0, w - 32.0, 23.0), p.text_secondary, true);
 
             let mut cy = card.bottom + 8.0;
-            for (sound, label, default) in [
-                (Sound::ReplaySaved, "Replay saved", "UI Toast Notification"),
-                (Sound::RecordingStarted, "Recording started", "UI Pop-up Open"),
-                (Sound::RecordingStopped, "Recording stopped", "UI Pop-up Close"),
-                (Sound::BufferStarted, "Buffer started", "On"),
-                (Sound::BufferStopped, "Buffer stopped", "Off"),
+            for (sound, label) in [
+                (Sound::ReplaySaved, "Replay saved"),
+                (Sound::RecordingStarted, "Recording started"),
+                (Sound::RecordingStopped, "Recording stopped"),
+                (Sound::BufferStarted, "Buffer started"),
+                (Sound::BufferStopped, "Buffer stopped"),
             ] {
                 let row = rect(x, cy, w, 54.0);
                 draw_card_frame(r, p, row, false, false);
                 let custom = sounds.custom.get(&sound);
-                let name = custom.and_then(|path| path.file_name()).and_then(|s| s.to_str()).unwrap_or(default);
+                let name = custom.and_then(|path| path.file_name()).and_then(|s| s.to_str()).unwrap_or("Default");
                 r.draw_text(label, TextKind::Label, rect(x + 16.0, cy + 8.0, w - 248.0, 20.0), p.text_primary, true);
                 r.draw_text(name, TextKind::Small, rect(x + 16.0, cy + 27.0, w - 248.0, 18.0), p.text_secondary, true);
                 let mut left = row.right - 224.0;
@@ -1354,7 +1362,7 @@ fn draw_audio_device_card(
     h
 }
 
-fn draw_toggle_card(
+pub(super) fn draw_toggle_card(
     r: &Renderer,
     p: &Palette,
     x: f32,
@@ -1396,7 +1404,7 @@ fn draw_two_pill(
     draw_pill_row(r, p, bounds, &[(a.0, a.1, true, a.2), (b.0, b.1, true, b.2)], enabled, hovered_id, hits, next_id);
 }
 
-fn draw_pill_row(
+pub(super) fn draw_pill_row(
     r: &Renderer,
     p: &Palette,
     bounds: D2D_RECT_F,
@@ -1598,7 +1606,7 @@ fn update_card_info(update: &super::UpdateUiState) -> (String, String, ButtonSty
     }
 }
 
-fn alloc_id(next_id: &mut u64) -> u64 {
+pub(super) fn alloc_id(next_id: &mut u64) -> u64 {
     let id = *next_id;
     *next_id += 1;
     id

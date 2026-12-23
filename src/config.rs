@@ -375,6 +375,7 @@ pub const MAX_VOLUME: f32 = 2.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub uploads: crate::uploads::Settings,
     /// Start the replay buffer automatically when the daemon launches.
     pub auto_replay: bool,
     /// Seconds the RAM replay ring buffer keeps (5..=600).
@@ -436,6 +437,8 @@ pub struct Config {
     pub toast_notifications: bool,
     /// Automatically download and install new GitHub releases on startup and while running.
     pub auto_update: bool,
+    /// Tracks whether one-time startup installation and registration already ran.
+    pub startup_configured: bool,
     pub hotkeys: Hotkeys,
     pub sounds: HotkeySounds,
     /// The last recording started, repaired at start-up if SlimFrames stopped while writing it.
@@ -479,6 +482,8 @@ impl Default for Config {
             flash_hud: true,
             toast_notifications: false,
             auto_update: true,
+            startup_configured: false,
+            uploads: Default::default(),
             hotkeys: Hotkeys::default(),
             sounds: HotkeySounds::default(),
             last_recording: None,
@@ -509,6 +514,13 @@ fn usual_path() -> Option<PathBuf> {
 fn portable(exe: &Path) -> Option<PathBuf> {
     let path = exe.with_file_name("settings.json");
     path.is_file().then_some(path)
+}
+
+pub fn is_portable() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    std::env::current_exe().ok().and_then(|exe| portable(&exe)).is_some()
 }
 
 impl Config {
@@ -970,10 +982,21 @@ Example C - Smaller replay and recording files
   Options            true or false
   Default            false
 
+"uploads"
+  What it does       Automatically shares saved MP4s. Configure in Settings > Auto Upload.
+  Options            replays and recordings default to false. provider is Auto or Custom.
+                     copy_link defaults to true. Credential fields contain Windows DPAPI ciphertext.
+                     Keep uploads.dat private. It stores encrypted link history and guest access.
+
 "auto_update"
   What it does       Automatically downloads and installs new releases from GitHub on startup and while running (update checks stay on).
   Options            true or false
   Default            true
+
+"startup_configured"
+  What it does       Tracked automatically after SlimFrames copies itself to LocalAppData and registers itself in Windows Startup apps.
+  Options            true or false
+  Default            false
 
 "hotkeys"
   What it does       Global keyboard shortcuts. Set any action to null to disable that shortcut.
@@ -994,7 +1017,7 @@ Example C - Smaller replay and recording files
   Default            null
 "#;
 
-fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

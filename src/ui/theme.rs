@@ -17,16 +17,18 @@ pub enum NavTab {
     Audio,
     GameCapture,
     Hotkeys,
+    Uploads,
 }
 
 impl NavTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Source,
         Self::Video,
         Self::Audio,
         Self::GameCapture,
         Self::Hotkeys,
+        Self::Uploads,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +39,7 @@ impl NavTab {
             Self::Audio => "Audio",
             Self::GameCapture => "Game Capture",
             Self::Hotkeys => "Hotkeys",
+            Self::Uploads => "Auto Upload",
         }
     }
 }
@@ -292,6 +295,14 @@ pub fn draw_icon(
                 ctx.FillEllipse(&e1, brush);
                 ctx.FillEllipse(&e2, brush);
             }
+        }
+        IconKind::Tab(NavTab::Uploads) => {
+            line(0.5, 0.65, 0.5, 0.11, sw);
+            line(0.24, 0.36, 0.5, 0.10, sw);
+            line(0.76, 0.36, 0.5, 0.10, sw);
+            line(0.12, 0.61, 0.12, 0.86, sw);
+            line(0.12, 0.86, 0.88, 0.86, sw);
+            line(0.88, 0.86, 0.88, 0.61, sw);
         }
         IconKind::Tab(NavTab::Hotkeys) => {
             let r = D2D_RECT_F {

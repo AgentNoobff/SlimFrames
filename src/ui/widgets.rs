@@ -16,6 +16,7 @@ pub enum CursorKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TextKey {
+    Upload(super::sharing::Field),
     Search,
     ReplaySeconds,
     Fps,
@@ -46,6 +47,7 @@ pub enum HotkeySlot {
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
+    Upload(super::sharing::Action),
     SelectTab(super::theme::NavTab),
     FocusText(TextKey),
     ClearSearch,

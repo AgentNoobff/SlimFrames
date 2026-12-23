@@ -3,6 +3,7 @@
 mod overlay;
 mod pages;
 mod renderer;
+mod sharing;
 mod source_ui;
 pub(crate) mod theme;
 mod widgets;
@@ -84,14 +85,18 @@ pub struct UpdateUiState {
 
 #[derive(Clone, PartialEq)]
 pub struct SettingsSnapshot {
+    pub uploads: Arc<Vec<crate::uploads::Row>>,
     pub config: Config,
     pub probe_report: EncoderProbeReport,
     pub recording_locked: bool,
     pub hotkey_error: Option<String>,
+    pub startup_notice: Option<String>,
     pub update: UpdateUiState,
 }
 
 pub enum UiEvent {
+    CancelUpload(u64),
+    TestUpload(crate::uploads::Settings),
     ApplyConfig(Config),
     SetHotkeyCapture(bool),
     OpenOutputFolder,
@@ -166,6 +171,7 @@ impl UiHandle {
 }
 
 struct WindowState {
+    sharing: sharing::Panel,
     hwnd: HWND,
     renderer: Renderer,
     palette: Palette,
@@ -226,10 +232,12 @@ fn run_ui_thread(
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
 
     let init_snap = pending_sync.lock().unwrap().take().unwrap_or_else(|| SettingsSnapshot {
+        uploads: Default::default(),
         config: Config::default(),
         probe_report: EncoderProbeReport::default(),
         recording_locked: false,
         hotkey_error: None,
+        startup_notice: None,
         update: UpdateUiState {
             current_version: crate::updater::current_version_str().to_owned(),
             stage: UpdateStage::Idle,
@@ -369,7 +377,16 @@ fn create_settings_window(
         _ => SourceTabMode::Display,
     };
 
+    let sharing = sharing::Panel::default();
+    sharing.set_hwnd(hwnd);
+
+    let initial_banner = initial
+        .startup_notice
+        .clone()
+        .map(|msg| (msg, false, Instant::now() + Duration::from_secs(16)));
+
     let mut st = Box::new(WindowState {
+        sharing,
         hwnd,
         renderer,
         palette,
@@ -410,7 +427,7 @@ fn create_settings_window(
         last_frame: None,
         caret_timer: false,
         debounce_deadline: None,
-        banner: None,
+        banner: initial_banner,
         update_banner_dismissed: false,
         layout: None,
     });
@@ -423,12 +440,17 @@ impl WindowState {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
+    fn show_banner(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.banner = Some((msg.into(), is_err, Instant::now() + Duration::from_secs(4)));
+    }
+
     fn sync_text_boxes_from_draft(&mut self, force: bool) {
         let set_if = |bx: &mut TextBoxState, key: TextKey, focused: Option<TextKey>, val: String| {
             if force || focused != Some(key) {
                 bx.set(val);
             }
         };
+        self.sharing.sync(&self.draft.uploads, self.focused_text);
         set_if(&mut self.replay_sec_box, TextKey::ReplaySeconds, self.focused_text, self.draft.replay_seconds.to_string());
         set_if(&mut self.fps_box, TextKey::Fps, self.focused_text, self.draft.fps.to_string());
         let kbps = match self.draft.quality {
@@ -453,6 +475,7 @@ impl WindowState {
 
     fn text_box_mut(&mut self, key: TextKey) -> &mut TextBoxState {
         match key {
+            TextKey::Upload(field) => &mut self.sharing.fields[field as usize],
             TextKey::Search => &mut self.search_box,
             TextKey::ReplaySeconds => &mut self.replay_sec_box,
             TextKey::Fps => &mut self.fps_box,
@@ -469,6 +492,7 @@ impl WindowState {
 
     fn commit_text_field(&mut self, key: TextKey) {
         match key {
+            TextKey::Upload(field) => self.commit_upload(field),
             TextKey::ReplaySeconds => {
                 if let Ok(v) = self.replay_sec_box.text.trim().parse::<u32>() {
                     self.draft.replay_seconds = v.clamp(5, 600);
@@ -659,19 +683,22 @@ impl WindowState {
 
     fn render(&mut self) {
         if let Some((_, _, when)) = &self.banner
-            && when.elapsed() > Duration::from_secs(4)
+            && Instant::now() >= *when
         {
             self.banner = None;
         }
 
         let max_scroll = self.layout.as_ref().map_or(0.0, |l| l.max_scroll_y);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.sharing.drain_thumbs(&mut self.renderer);
 
         self.renderer.begin(self.palette.window_bg);
         let banner_pair = self.banner.as_ref().map(|(m, e, _)| (m.clone(), *e));
         let live_probe = self.live_probe_report_for(self.draft.codec);
         let anims = &self.toggle_anims;
         let view = PageView {
+            sharing: &self.sharing,
+            uploads: &self.snapshot.uploads,
             config: &self.draft,
             probe_report: &live_probe,
             recording_locked: self.snapshot.recording_locked,
@@ -774,6 +801,7 @@ impl WindowState {
         }
 
         match action {
+            UiAction::Upload(action) => self.upload_action(action),
             UiAction::SelectTab(tab) => {
                 self.set_focus(None);
                 self.search_box.set("");
@@ -795,6 +823,7 @@ impl WindowState {
                 {
                     let renderer = &self.renderer;
                     let bx = match key {
+                        TextKey::Upload(field) => &mut self.sharing.fields[field as usize],
                         TextKey::Search => &mut self.search_box,
                         TextKey::ReplaySeconds => &mut self.replay_sec_box,
                         TextKey::Fps => &mut self.fps_box,
@@ -904,7 +933,7 @@ impl WindowState {
                     } else {
                         format!("{} ({})", win.title, win.exe)
                     };
-                    self.banner = Some((format!("Source set to {label}"), false, Instant::now()));
+                    self.show_banner(format!("Source set to {label}"), false);
                     self.emit_apply_now();
                 }
             }
@@ -927,7 +956,7 @@ impl WindowState {
                         self.emit_apply_now();
                     }
                 } else {
-                    self.banner = Some(("Target window must be open and not minimized to crop visually.".into(), true, Instant::now()));
+                    self.show_banner("Target window must be open and not minimized to crop visually.", true);
                 }
             }
             UiAction::ClearRegion => {
@@ -1339,7 +1368,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 if let Some(err) = &snap.hotkey_error {
-                    st.banner = Some((err.clone(), true, Instant::now()));
+                    st.show_banner(err.clone(), true);
                 }
                 st.snapshot = snap;
                 st.invalidate();
@@ -1353,6 +1382,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = ShowWindow(hwnd, show);
                 let _ = SetForegroundWindow(hwnd);
             }
+            st.invalidate();
+            LRESULT(0)
+        }
+        sharing::WM_APP_THUMB => {
             st.invalidate();
             LRESULT(0)
         }
@@ -1492,7 +1525,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         .filter(|&s| s != slot)
                         .any(|s| hotkey_slot_mut(&mut st.draft.hotkeys, s).as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&text)));
                     if dup {
-                        st.banner = Some((format!("{text} is already assigned to another action."), true, Instant::now()));
+                        st.show_banner(format!("{text} is already assigned to another action."), true);
                     } else {
                         *hotkey_slot_mut(&mut st.draft.hotkeys, slot) = Some(text);
                         st.just_captured_hotkey = true;
@@ -1550,7 +1583,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            if let Some(idx) = (0x31..=0x36).position(|k| k == vk)
+            if let Some(idx) = (0x31..=0x37).position(|k| k == vk)
                 && !ctrl && !alt
             {
                 st.handle_action(UiAction::SelectTab(NavTab::ALL[idx]), 0.0);

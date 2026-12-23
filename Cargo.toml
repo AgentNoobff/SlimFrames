@@ -1,6 +1,6 @@
 [package]
 name = "slimframes"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "The lightest Windows screen recorder, with instant replay and hardware encoding"
@@ -14,12 +14,15 @@ categories = ["multimedia::video", "os::windows-apis"]
 dirs = "7.0.0"
 global-hotkey = "0.10.0"
 hook-ipc = { path = "crates/hook-ipc" }
+httpdate = "1"
 miniz_oxide = "0.9.1"
 # Required by windows-capture.
 parking_lot = "0.12.5"
+rusty-s3 = "0.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tray-icon = { version = "0.28.0", default-features = false }
+url = "2"
 wasapi = "0.28.0"
 windows = { version = "0.62.2", features = [
     "Data_Xml_Dom",

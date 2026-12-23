@@ -184,7 +184,7 @@ In **Settings → Hotkeys**, adjust sound volume or set it to 0 to mute. Each ac
 
 **Audio → Desktop Audio → All outputs** captures audio across playback devices and excludes SlimFrames, including hotkey sounds and previews. This uses [Windows process loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). If unavailable, SlimFrames captures the default device. Single-device capture mutes hotkey sounds while recording or buffering. A microphone can still pick up sound from speakers.
 
-The built-in sounds are [CC0](https://creativecommons.org/publicdomain/zero/1.0/) clips from Freesound. Qvantor created [UI Toast Notification](https://freesound.org/people/Qvantor/sounds/878254/) for replay saves and [UI Pop-up Open](https://freesound.org/people/Qvantor/sounds/878253/) and [UI Pop-up Close](https://freesound.org/people/Qvantor/sounds/878252/) for recording. The buffer tones are the fourth- and third-last effects in [On/Off sounds (with variation)](https://freesound.org/people/Teh_Bucket/sounds/625753/) by Teh_Bucket.
+The built-in sounds are [CC0](https://creativecommons.org/publicdomain/zero/1.0/) clips from Freesound. Qvantor created [UI Toast Notification](https://freesound.org/people/Qvantor/sounds/878254/) for replay saves and [UI Pop-up Open](https://freesound.org/people/Qvantor/sounds/878253/) and [UI Pop-up Close](https://freesound.org/people/Qvantor/sounds/878252/) for the replay buffer. The recording tones are the fourth- and third-last effects in [On/Off sounds (with variation)](https://freesound.org/people/Teh_Bucket/sounds/625753/) by Teh_Bucket.
 
 ## Configuration
 
@@ -226,6 +226,31 @@ Right-click or left-click the tray icon and choose **Settings...** to configure 
 | `auto_update` | `true` | Automatically download and install new releases from GitHub |
 | `hotkeys` | `Alt+H`, `Ctrl+Alt+R`, `Ctrl+Alt+P` | Global shortcuts for `save_replay`, `record`, `pause`, and `replay` |
 | `sounds` | `{"volume":70,"custom":{}}` | Hotkey volume (0 to 100) and optional file paths for `replay_saved`, `recording_started`, `recording_stopped`, `buffer_started`, and `buffer_stopped` |
+
+## Uploads and sharing
+
+Uploads are off by default. Open **Settings → Uploads** and enable **Upload saved replays**, **Upload completed recordings**, or both. A successful upload copies the link to your clipboard unless you turn that off. **Activity & clips** shows progress, cancellation, errors and your last 100 successful shares. **Play local** opens the original in SlimFrames. **Open link** opens the recipient's page.
+
+Only new, successfully finalized MP4s are eligible. SlimFrames streams the original bytes and leaves the local file alone. Keep SlimFrames running until the queue finishes. Closing Settings leaves the tray app running. Exiting interrupts the queue. Files that finish saving during shutdown are queued once at next launch if the file and upload settings still match. If a server stops responding after it may have received the video, SlimFrames stops to avoid making another copy. Cancelling cannot retract a video a host has already received.
+
+**Auto** needs no account or key. Anyone with a link may be able to view the recording. The first eligible host that accepts the clip wins. Hosts can apply additional IP limits, change retention or remove content. Browser playback depends on the original codec.
+
+| Auto priority | Limits and expected lifetime |
+| --- | --- |
+| 1. [SAVEDLY](https://savedly.net/file-upload-api) | 90 MB per request, then website multipart protocol (undocumented and subject to change). 500/hour, 3,000/day, 200 GB/day. Expires after 7 inactive days. |
+| 2. [Scuttled](https://scuttled.net/paste/about) | 50 MB, 200 MB/day. 30 to 180 days. |
+| 3. [OkFile](https://ok26.org/en/) | Guest limit up to 1 GiB, 24 hours. The download link defaults to 10 downloads. SlimFrames shares the player. |
+| 4. [Catbox](https://catbox.moe/tools.php) | 200 MB, 2 years inactive. Anonymous deletion is restricted. Respect commercial use and hotlinking restrictions. |
+| 5. [Gofile](https://gofile.io/api) | Reuses a guest token. 10,000 items, 100 GB traffic per 30 days. 10 days without downloads. |
+| 6. [Filebin](https://filebin.net/api) | About 5 days, subject to capacity. Anyone with the link can delete the bin. |
+| 7. [Tmpfiles](https://tmpfiles.org/api) | 100 MB, 48 hours. |
+| 8. [PixelVault](https://pixelvault.dev/docs/api/playground/) | 25 MB, 3/hour, 24 hours and about 200 MB playback. |
+
+**[PixelStream](https://pixelstream.cc/api/)** and **[Vidlify](https://vidlify.to/api)** use your own API keys and the free-plan limits shown in Settings. Manual providers never fall back to another service.
+
+**Custom** supports HTTPS S3-compatible storage. For Cloudflare R2, enter your S3 endpoint, bucket, region `auto`, access key ID and secret, and leave path-style URLs enabled. **Test Connection** checks bucket access with HeadBucket. Uploading also requires write access. Set a public base URL mapped to the bucket root or explicitly enable 24-hour signed downloads with read access. SlimFrames checks the recipient URL before sharing. Treat signed links like passwords. Configure a bucket lifecycle policy for incomplete multipart uploads.
+
+Windows DPAPI protects credential fields in `settings.json` and the separate `uploads.dat` beside it. This history includes links, local paths, host IDs, deletion tokens when available, guest access and quota counters. Keep both files private. Protected data is tied to your Windows user profile, including in portable mode.
 
 ## Game Capture and Performance Settings
 

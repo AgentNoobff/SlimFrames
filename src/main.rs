@@ -11,6 +11,7 @@ mod tray;
 mod ui;
 mod update_notice;
 mod updater;
+mod uploads;
 mod win;
 use win as platform;
 

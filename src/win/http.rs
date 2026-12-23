@@ -24,7 +24,7 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-struct InternetHandle(*mut c_void);
+pub(crate) struct InternetHandle(pub(crate) *mut c_void);
 
 impl Drop for InternetHandle {
     fn drop(&mut self) {
@@ -204,7 +204,7 @@ fn request(
     Ok(HttpResponse { status, location, body })
 }
 
-fn query_header_string(req: *mut c_void, level: u32) -> Option<String> {
+pub(crate) fn query_header_string(req: *mut c_void, level: u32) -> Option<String> {
     let mut bytes = 0u32;
     let mut idx = 0u32;
     let _ = unsafe { WinHttpQueryHeaders(req, level, PCWSTR::null(), None, &mut bytes, &mut idx) };

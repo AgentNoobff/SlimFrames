@@ -53,6 +53,7 @@ enum DaemonEvent {
     Tray(TrayCommand),
     Ui(UiEvent),
     JobDone(JobOutcome),
+    UploadComplete(String),
     SessionWake,
     SecondInstance,
     UpdateChecked {
@@ -221,6 +222,7 @@ impl JobHandle {
 }
 
 struct Daemon {
+    uploads: crate::uploads::Queue,
     hwnd: HWND,
     wake: DaemonWake,
     config: Config,
@@ -243,6 +245,7 @@ struct Daemon {
     update_notice: Arc<UpdateNotice>,
     tray_open_prompt: Arc<Mutex<Option<NoticePayload>>>,
     update_downloading_guard: Arc<AtomicBool>,
+    startup_notice: Option<String>,
     should_exit: bool,
 }
 
@@ -261,6 +264,30 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
 
     let mut config = Config::load();
     config.ensure_exists();
+
+    let mut startup_notice = None;
+    if !config.startup_configured && !cfg!(test) {
+        let portable = config::is_portable();
+        match sys::install_and_register_startup(portable) {
+            Ok(installed_exe) => {
+                config.startup_configured = true;
+                let _ = config.save();
+                let msg = if portable {
+                    "Added to Startup apps. SlimFrames will run automatically when you sign in.".to_owned()
+                } else {
+                    format!(
+                        "Added to Startup apps ({}). SlimFrames will run automatically when you sign in.",
+                        installed_exe.display()
+                    )
+                };
+                sys::notify(&msg);
+                startup_notice = Some(msg);
+            }
+            Err(e) => {
+                sys::flash(&format!("Could not add to Startup apps: {e}"), false);
+            }
+        }
+    }
 
     if config::first_instance() {
         recover_last_recording(&mut config);
@@ -353,7 +380,18 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
     };
 
     let cached_monitor_handle = monitor_handle.or_else(|| resolve_probe_monitor_handle(&config.source));
+    let uploads = {
+        let wake = wake.clone();
+        let events = events.clone();
+        crate::uploads::Queue::new(move |copy| {
+            if let Some(url) = copy {
+                events.lock().unwrap().push(DaemonEvent::UploadComplete(url));
+            }
+            wake.wake();
+        })
+    };
     let mut daemon = Daemon {
+        uploads,
         hwnd,
         wake,
         config,
@@ -376,6 +414,7 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
         update_notice,
         tray_open_prompt,
         update_downloading_guard: Arc::new(AtomicBool::new(false)),
+        startup_notice: startup_notice.clone(),
         should_exit: false,
     };
 
@@ -385,10 +424,16 @@ fn run_inner(updated_tag: Option<String>) -> Result<(), String> {
     } else if daemon.hotkeys.is_none() {
         daemon.flash("Global hotkeys unavailable", false);
     }
-    if let Some(tag) = updated_tag {
-        daemon.flash(&format!("Updated to SlimFrames {tag}"), true);
+    match (updated_tag, startup_notice.is_some()) {
+        (Some(tag), true) => daemon.flash(&format!("Updated to SlimFrames {tag} · Added to Startup apps"), true),
+        (Some(tag), false) => daemon.flash(&format!("Updated to SlimFrames {tag}"), true),
+        (None, true) => daemon.flash("Added to Startup apps · runs automatically", true),
+        (None, false) => {}
     }
 
+    for path in crate::uploads::take_deferred(&daemon.config.uploads) {
+        daemon.uploads.submit(Some(path), &daemon.config.uploads);
+    }
     daemon.open_or_focus_settings();
     if daemon.config.auto_replay {
         daemon.start_replay(false);
@@ -493,6 +538,10 @@ impl Daemon {
                 }
                 DaemonEvent::Tray(cmd) => self.handle_tray(cmd),
                 DaemonEvent::Ui(ev) => self.handle_ui(ev),
+                DaemonEvent::UploadComplete(link) => {
+                    let copied = crate::uploads::copy_link(self.hwnd.0 as isize, &link);
+                    self.flash(if copied { "Upload complete · Link copied" } else { "Upload complete · Copy link in Uploads" }, copied);
+                }
                 DaemonEvent::JobDone(outcome) => self.handle_job_done(outcome),
                 DaemonEvent::SessionWake => self.check_active_session(),
                 DaemonEvent::SecondInstance => self.open_or_focus_settings(),
@@ -596,7 +645,11 @@ impl Daemon {
             return;
         }
         self.cached_monitor_handle = resolve_probe_monitor_handle(&self.config.source);
+        if config::path().is_some_and(|p| p.with_file_name("uploads.dat").exists()) {
+            self.uploads.start();
+        }
         let snap = self.settings_snapshot(None);
+        self.startup_notice = None;
         let events = self.events.clone();
         let wake = self.wake.clone();
         let wake_ev = wake.clone();
@@ -629,6 +682,8 @@ impl Daemon {
                 }
                 self.last_ui_snapshot = None;
             }
+            UiEvent::CancelUpload(id) => self.uploads.cancel(id),
+            UiEvent::TestUpload(settings) => self.uploads.submit(None, &settings),
             UiEvent::OpenOutputFolder => sys::open_folder(&self.config.output_dir),
             UiEvent::CheckForUpdates => self.request_manual_update_check(),
             UiEvent::InstallUpdateNow => self.install_update_now(),
@@ -664,6 +719,7 @@ impl Daemon {
                 if session_changed && self.is_recording() {
                     self.flash("Stop recording before changing video, audio, or source settings", false);
                     let snap = self.settings_snapshot(None);
+        self.startup_notice = None;
                     if let Some(ui) = &self.ui {
                         ui.sync(snap.clone());
                     }
@@ -742,10 +798,12 @@ impl Daemon {
 
     fn settings_snapshot_with(&self, probe_report: crate::platform::encoder::EncoderProbeReport, hotkey_error: Option<String>) -> SettingsSnapshot {
         SettingsSnapshot {
+            uploads: self.uploads.snapshot(),
             config: self.config.clone(),
             probe_report,
             recording_locked: self.is_recording(),
             hotkey_error,
+            startup_notice: self.startup_notice.clone(),
             update: self.update_ui_state(),
         }
     }
@@ -1096,11 +1154,16 @@ impl Daemon {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.flash(&format!("Saved {name}"), true);
                 self.toast(&format!("Replay saved: {}", path.display()));
+                if self.config.uploads.replays {
+                    self.uploads.submit(Some(path), &self.config.uploads);
+                }
             }
             JobOutcome::ReplaySaved(Err(e), _) => {
                 self.flash(&format!("Replay save failed: {e}"), false);
             }
             JobOutcome::RecordingSaved(Ok(path)) => {
+                // A save can complete between the initial poll and draining events.
+                self.poll_saving();
                 if self.config.last_recording.as_deref() == Some(path.as_path()) {
                     self.config.last_recording = None;
                     let _ = self.config.save();
@@ -1109,6 +1172,9 @@ impl Daemon {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.flash(&format!("Saved {name}"), false);
                 self.toast(&format!("Recording saved: {}", path.display()));
+                if self.config.uploads.recordings {
+                    self.uploads.submit(Some(path), &self.config.uploads);
+                }
             }
             JobOutcome::RecordingSaved(Err(e)) => {
                 self.flash(&format!("Recording failed: {e}"), false);
@@ -1651,16 +1717,32 @@ impl Daemon {
         }
         let _ = self.config.save();
         self.config_mtime = config_mtime();
+        let mut deferred = Vec::new();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
             if self.config.last_recording.as_deref() == Some(path.as_path()) {
                 self.config.last_recording = None;
                 let _ = self.config.save();
                 self.config_mtime = config_mtime();
             }
+            if self.config.uploads.recordings {
+                deferred.push(path);
+            }
         }
         for mut job in self.jobs.drain(..) {
             job.join();
         }
+        // Saves can finish after the message loop has stopped. Hand off only files
+        // which have never entered the upload queue, once, on the next launch.
+        for event in self.events.lock().unwrap().drain(..) {
+            match event {
+                DaemonEvent::JobDone(JobOutcome::ReplaySaved(Ok(path), _)) if self.config.uploads.replays => deferred.push(path),
+                DaemonEvent::JobDone(JobOutcome::RecordingSaved(Ok(path))) if self.config.uploads.recordings => deferred.push(path),
+                _ => {}
+            }
+        }
+        deferred.sort();
+        deferred.dedup();
+        crate::uploads::defer(&self.config.uploads, deferred);
     }
 }
 
