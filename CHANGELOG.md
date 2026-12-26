@@ -2,11 +2,15 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.7.1] - 2026-12-26
+
+- Pause automatic uploads when migrating retired PixelStream or Vidlify settings until the user chooses Auto or Custom and re-enables uploads.
+
 ## [0.7.0] - 2026-12-24
 
-- Add automatic uploading for saved replays and completed recordings with Auto fallback, API-key hosts, and custom S3-compatible storage.
+- Add automatic uploading for saved replays and completed recordings with Auto fallback and custom S3-compatible storage.
 - Add an Auto Upload settings tab with progress, cancel, history, clipboard link copy, and DPAPI-protected credentials.
-- Copy SlimFrames to LocalAppData and register it for Windows startup on first run unless portable mode is used.
+- Register SlimFrames for Windows Startup on first run. Standard mode copies the EXE to LocalAppData; portable mode registers the EXE at its current location.
 - Swap the built-in recording and replay buffer hotkey sounds and show Default for built-in sounds in Settings.
 
 ## [0.6.0] - 2026-12-23

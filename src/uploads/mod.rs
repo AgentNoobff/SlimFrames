@@ -34,21 +34,15 @@ pub enum Selection {
     #[default]
     Auto,
     Custom,
+    // Retired destinations must not silently opt users into anonymous hosting.
+    #[serde(alias = "PixelStream", alias = "Vidlify")]
+    NeedsChoice,
 }
-fn deserialize_selection<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Selection, D::Error> {
-    match String::deserialize(d)?.as_str() {
-        "Auto" | "PixelStream" | "Vidlify" => Ok(Selection::Auto),
-        "Custom" => Ok(Selection::Custom),
-        _ => Err(serde::de::Error::custom("unknown upload provider")),
-    }
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Settings {
     pub replays: bool,
     pub recordings: bool,
     pub copy_link: bool,
-    #[serde(deserialize_with = "deserialize_selection")]
     pub provider: Selection,
     pub endpoint: String,
     pub bucket: String,
@@ -59,6 +53,35 @@ pub struct Settings {
     pub secret: Protected,
     pub path_style: bool,
     pub presign: bool,
+}
+// Deserialize the persisted fields using the normal defaults, then enforce the
+// migration invariant for every read (including deferred jobs).
+#[derive(Deserialize)]
+#[serde(default = "Settings::default", remote = "Settings")]
+struct StoredSettings {
+    replays: bool,
+    recordings: bool,
+    copy_link: bool,
+    provider: Selection,
+    endpoint: String,
+    bucket: String,
+    region: String,
+    prefix: String,
+    delivery: String,
+    access: Protected,
+    secret: Protected,
+    path_style: bool,
+    presign: bool,
+}
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut settings = StoredSettings::deserialize(deserializer)?;
+        if settings.provider == Selection::NeedsChoice {
+            settings.replays = false;
+            settings.recordings = false;
+        }
+        Ok(settings)
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -99,6 +122,7 @@ impl Selection {
         match self {
             Self::Auto => &AUTO,
             Self::Custom => &[Custom],
+            Self::NeedsChoice => &[],
         }
     }
 }
@@ -269,6 +293,9 @@ fn dispatch(
     ctx: &mut Context,
     mut attempt: impl FnMut(Provider, &mut Context) -> Result<UploadResult>,
 ) -> Result<UploadResult> {
+    if ctx.settings.provider == Selection::NeedsChoice {
+        return Err(Error::Invalid("Choose an upload provider in Settings."));
+    }
     let clip = ctx.clip.ok_or(Error::Local)?;
     let mut last = Error::Invalid("No eligible host. Check size, format and quotas.");
     for &p in ctx.settings.provider.providers() {

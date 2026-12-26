@@ -985,6 +985,7 @@ Example C - Smaller replay and recording files
 "uploads"
   What it does       Automatically shares saved MP4s. Configure in Settings > Auto Upload.
   Options            replays and recordings default to false. provider is Auto or Custom.
+                     Retired PixelStream/Vidlify settings become NeedsChoice and pause uploads until you choose a provider again.
                      copy_link defaults to true. Credential fields contain Windows DPAPI ciphertext.
                      Keep uploads.dat private. It stores encrypted link history and guest access.
 
@@ -994,7 +995,7 @@ Example C - Smaller replay and recording files
   Default            true
 
 "startup_configured"
-  What it does       Tracked automatically after SlimFrames copies itself to LocalAppData and registers itself in Windows Startup apps.
+  What it does       Tracked automatically after SlimFrames registers itself in Windows Startup apps. Standard mode copies the EXE to LocalAppData. Portable mode uses its current location.
   Options            true or false
   Default            false
 
@@ -1188,6 +1189,19 @@ mod tests {
         assert_eq!((wild.replay_seconds, wild.fps, wild.keyframe_interval, wild.mic_volume, wild.quality), (600, 1, 2, MAX_VOLUME, Quality::Cqp(MAX_CQP)));
         assert_eq!((huge.replay_seconds, huge.fps, huge.keyframe_interval, huge.system_volume, huge.quality), (5, 240, 1, 0.0, Quality::BitrateKbps(MAX_BITRATE_KBPS)));
         assert_eq!((fine.replay_seconds, fine.fps, fine.resolution, fine.codec, fine.audio_tracks, fine.output_dir), (90, 30, Resolution::P720, VideoCodec::HEVC, AudioTracks::MixedAndSeparate, absolute));
+    }
+
+    #[test]
+    fn retired_upload_provider_pauses_uploads_on_config_load() {
+        for provider in ["PixelStream", "Vidlify", "NeedsChoice"] {
+            let input = format!(r#"{{"fps":30,"uploads":{{"provider":"{provider}","replays":true,"recordings":true}}}}"#);
+            let parsed = Config::parse(&input).unwrap();
+            assert_eq!(parsed.fps, 30);
+            assert_eq!(parsed.uploads.provider, crate::uploads::Selection::NeedsChoice);
+            assert!(!parsed.uploads.replays && !parsed.uploads.recordings);
+            let reloaded = Config::parse(&serde_json::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reloaded.uploads, parsed.uploads);
+        }
     }
 
     #[test]

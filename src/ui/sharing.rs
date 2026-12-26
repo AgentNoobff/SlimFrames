@@ -279,9 +279,16 @@ impl WindowState {
                 self.scroll_to(0.0);
                 return;
             }
-            Action::Choose(p) => s.provider = p,
-            Action::Replays => s.replays = !s.replays,
-            Action::Recordings => s.recordings = !s.recordings,
+            Action::Choose(p) => {
+                if s.provider == Selection::NeedsChoice {
+                    s.replays = false;
+                    s.recordings = false;
+                }
+                s.provider = p;
+            }
+            Action::Replays if s.provider != Selection::NeedsChoice => s.replays = !s.replays,
+            Action::Recordings if s.provider != Selection::NeedsChoice => s.recordings = !s.recordings,
+            Action::Replays | Action::Recordings => return,
             Action::Clipboard => s.copy_link = !s.copy_link,
             Action::PathStyle => s.path_style = !s.path_style,
             Action::Presign => s.presign = !s.presign,
@@ -667,6 +674,9 @@ pub(super) fn draw(
     }
 
     let info = match s.provider {
+        Selection::NeedsChoice => {
+            "Your previous upload provider is no longer available. Choose Auto or Custom, then enable uploads again."
+        }
         Selection::Auto => "No account needed. Anyone with the link can view your clip.",
         Selection::Custom => {
             "S3-compatible storage or Cloudflare R2. Use HTTPS and your own keys. Public links follow your bucket’s retention policy."
@@ -690,7 +700,7 @@ pub(super) fn draw(
     y += h + 10.0;
 
     let fields: &[Field] = match s.provider {
-        Selection::Auto => &[],
+        Selection::Auto | Selection::NeedsChoice => &[],
         Selection::Custom => &[Endpoint, Bucket, Region, Access, Secret, Prefix, Delivery],
     };
     for &field in fields {
@@ -797,7 +807,7 @@ pub(super) fn draw(
             label,
             desc,
             on,
-            true,
+            s.provider != Selection::NeedsChoice || i == 4,
             act(a),
             v.hovered_id,
             v.toggle_anim,

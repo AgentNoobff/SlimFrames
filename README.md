@@ -123,7 +123,7 @@ Measured on Windows 11 with an Intel Core i3-8100 (4C/4T) and Intel UHD Graphics
   <tbody>
     <tr>
       <td>Binary / install footprint</td>
-      <td>~2.1 MB single <code>.exe</code></td>
+      <td>Single <code>.exe</code></td>
       <td>Full studio install + browser runtime</td>
     </tr>
     <tr>
@@ -170,7 +170,7 @@ Most desktop recorders run a full scene compositor and live preview canvas even 
 - **System and mic audio** records desktop audio via WASAPI loopback (`48 kHz` stereo AAC-LC) with optional microphone mixing, per-device selection, separate MP4 audio tracks, and a built-in limiter
 - **Crash-safe H.264 recordings** writes fragmented MP4 during H.264 capture and converts to standard seekable MP4 on finish, automatically repairing unfinished files on next launch (HEVC and AV1 write standard MP4 directly)
 - **Capture-excluded feedback and updates** shows a native GDI status pill and update prompt marked `WDA_EXCLUDEFROMCAPTURE` so notifications never appear in your clips, with automatic GitHub release checks and self-updating (`auto_update`)
-- **Portable mode** activates automatically whenever a `settings.json` file exists next to `slimframes.exe`
+- **Portable mode** activates automatically whenever a `settings.json` file exists next to `slimframes.exe`. On first run, both modes register SlimFrames in Windows Startup; standard mode copies the EXE to LocalAppData, while portable mode registers it at its current location.
 
 ## Default Hotkeys
 
@@ -246,7 +246,7 @@ Only new, successfully finalized MP4s are eligible. SlimFrames streams the origi
 | 7. [Tmpfiles](https://tmpfiles.org/api) | 100 MB, 48 hours. |
 | 8. [PixelVault](https://pixelvault.dev/docs/api/playground/) | 25 MB, 3/hour, 24 hours and about 200 MB playback. |
 
-**[PixelStream](https://pixelstream.cc/api/)** and **[Vidlify](https://vidlify.to/api)** use your own API keys and the free-plan limits shown in Settings. Manual providers never fall back to another service.
+Auto and Custom are the available provider choices. Custom never falls back to an anonymous host. If settings from a pre-release build specified PixelStream or Vidlify, SlimFrames pauses both automatic upload options until you select a supported provider and re-enable uploads.
 
 **Custom** supports HTTPS S3-compatible storage. For Cloudflare R2, enter your S3 endpoint, bucket, region `auto`, access key ID and secret, and leave path-style URLs enabled. **Test Connection** checks bucket access with HeadBucket. Uploading also requires write access. Set a public base URL mapped to the bucket root or explicitly enable 24-hour signed downloads with read access. SlimFrames checks the recipient URL before sharing. Treat signed links like passwords. Configure a bucket lifecycle policy for incomplete multipart uploads.
 

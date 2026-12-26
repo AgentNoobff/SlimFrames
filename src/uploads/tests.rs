@@ -209,7 +209,7 @@ fn okfile_uses_player_and_resolves_lost_completion() {
     )
 }
 #[test]
-fn secrets_are_protected_and_legacy_providers_fall_back_to_auto() {
+fn secrets_are_protected_and_current_providers_round_trip() {
     let mut config = crate::config::Config::default();
     assert!(!config.uploads.replays && !config.uploads.recordings && config.uploads.copy_link);
     config.uploads.replays = true;
@@ -221,11 +221,37 @@ fn secrets_are_protected_and_legacy_providers_fall_back_to_auto() {
     let decoded: crate::config::Config = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.uploads, config.uploads);
     assert!(!decoded.session_changed(&crate::config::Config::default()));
-    for old in ["PixelStream", "Vidlify"] {
-        let legacy = serde_json::json!({ "provider": old, "replays": true });
-        let parsed: Settings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.provider, Selection::Auto);
-        assert!(parsed.replays);
+    for provider in [Selection::Auto, Selection::Custom] {
+        let settings = Settings { provider, replays: true, recordings: true, ..Default::default() };
+        let round_trip: Settings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!(round_trip, settings);
+    }
+}
+#[test]
+fn retired_providers_require_a_fresh_choice() {
+    for old in ["PixelStream", "Vidlify", "NeedsChoice"] {
+        for (replays, recordings) in [(true, false), (false, true), (true, true), (false, false)] {
+            let legacy = serde_json::json!({
+                "provider": old, "replays": replays, "recordings": recordings,
+                "copy_link": false, "bucket": "existing", "region": "example"
+            });
+            let parsed: Settings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.provider, Selection::NeedsChoice);
+            assert!(!parsed.replays && !parsed.recordings);
+            assert!(!parsed.copy_link);
+            assert_eq!(parsed.bucket, "existing");
+            assert_eq!(parsed.region, "example");
+            let round_trip: Settings = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert_eq!(round_trip, parsed);
+            assert!(parsed.provider.providers().is_empty());
+
+            let m = Mock::new([]);
+            let mut a = Archive::default();
+            // A pending selection cannot dispatch even if a caller bypasses the UI.
+            let forced = Settings { replays: true, recordings: true, ..parsed };
+            assert!(matches!(run(&m, &clip(48), &forced, &mut a), Err(Error::Invalid(_))));
+            assert!(m.requests.borrow().is_empty());
+        }
     }
 }
 #[test]
