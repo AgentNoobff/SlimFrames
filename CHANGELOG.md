@@ -2,6 +2,12 @@
 
 All notable changes to SlimFrames will be documented in this file.
 
+## [0.7.2] - 2026-12-31
+
+### Fixed
+
+- Switch NVENC async completion and EOS events to manual-reset and cache ready state so polling does not consume the signal before reading encoded frames.
+
 ## [0.7.1] - 2026-12-26
 
 - Pause automatic uploads when migrating retired PixelStream or Vidlify settings until the user chooses Auto or Custom and re-enables uploads.

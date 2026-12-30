@@ -16,7 +16,7 @@ use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{GUID, Interface, PCSTR, s, w};
 
 use super::mf::{
@@ -836,6 +836,7 @@ struct PendingFrame {
     slot: usize,
     pts: i64,
     duration: i64,
+    ready: bool,
 }
 
 pub struct NvencEncoder {
@@ -993,7 +994,8 @@ impl NvencEncoder {
                 return Err(enc.api.err(enc.encoder, "nvEncCreateBitstreamBuffer", sts));
             }
             let event = if enc.async_enabled {
-                let ev = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+                // Manual-reset so polling in next_event()/try_next_event() never consumes the signal before pull().
+                let ev = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?;
                 let mut ev_req = NvEncEventParams {
                     version: NV_ENC_EVENT_PARAMS_VER,
                     completion_event: ev.0,
@@ -1014,7 +1016,7 @@ impl NvencEncoder {
             enc.free_tasks.push_back(i);
         }
         if async_enabled {
-            let ev = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+            let ev = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?;
             let mut ev_req = NvEncEventParams {
                 version: NV_ENC_EVENT_PARAMS_VER,
                 completion_event: ev.0,
@@ -1096,27 +1098,25 @@ impl NvencEncoder {
             if !self.drain_sent {
                 self.send_eos()?;
             }
-            let Some(front) = self.pending.front() else {
+            if self.pending.is_empty() {
                 return Ok(VideoEvent::Drained);
-            };
-            self.wait_task(front.task_idx, 5_000)?;
+            }
+            self.wait_front(5_000)?;
             return Ok(VideoEvent::HaveOutput);
         }
 
-        if let Some(front) = self.pending.front() {
-            if self.task_ready(front.task_idx) {
-                return Ok(VideoEvent::HaveOutput);
-            }
+        if self.front_ready() {
+            return Ok(VideoEvent::HaveOutput);
         }
         if !self.free_tasks.is_empty() {
             self.input_ready_emitted = true;
             return Ok(VideoEvent::NeedInput);
         }
-        let Some(front) = self.pending.front() else {
+        if self.pending.is_empty() {
             self.input_ready_emitted = true;
             return Ok(VideoEvent::NeedInput);
-        };
-        self.wait_task(front.task_idx, 5_000)?;
+        }
+        self.wait_front(5_000)?;
         Ok(VideoEvent::HaveOutput)
     }
 
@@ -1124,10 +1124,8 @@ impl NvencEncoder {
         if self.draining && !self.drain_sent {
             self.send_eos()?;
         }
-        if let Some(front) = self.pending.front() {
-            if self.task_ready(front.task_idx) {
-                return Ok(Some(VideoEvent::HaveOutput));
-            }
+        if self.front_ready() {
+            return Ok(Some(VideoEvent::HaveOutput));
         }
         if self.draining && self.pending.is_empty() {
             return Ok(Some(VideoEvent::Drained));
@@ -1142,6 +1140,13 @@ impl NvencEncoder {
     pub fn push(&mut self, slot: usize, time: i64, duration: i64) -> Result<(), String> {
         self.input_ready_emitted = false;
         let task_idx = self.free_tasks.pop_front().ok_or("NVENC task pool exhausted")?;
+
+        if let Some(ev) = self.tasks[task_idx].event
+            && let Err(e) = unsafe { ResetEvent(ev) }
+        {
+            self.free_tasks.push_back(task_idx);
+            return Err(format!("ResetEvent failed ({e})"));
+        }
 
         let map_fn = self.api.fn_list.nv_enc_map_input_resource.ok_or("missing nvEncMapInputResource")?;
         let unmap_fn = self.api.fn_list.nv_enc_unmap_input_resource;
@@ -1186,7 +1191,7 @@ impl NvencEncoder {
             let sts = unsafe { enc_fn(self.encoder, &mut pic) };
             match sts {
                 NV_ENC_SUCCESS => {
-                    self.pending.push_back(PendingFrame { task_idx, slot, pts: time, duration });
+                    self.pending.push_back(PendingFrame { task_idx, slot, pts: time, duration, ready: false });
                     return Ok(());
                 }
                 NV_ENC_ERR_ENCODER_BUSY => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -1212,10 +1217,7 @@ impl NvencEncoder {
     }
 
     pub fn pull(&mut self) -> Result<Option<Packet>, String> {
-        let Some(front) = self.pending.front() else {
-            return Ok(None);
-        };
-        if !self.task_ready(front.task_idx) {
+        if !self.front_ready() {
             return Ok(None);
         }
         let front = self.pending.pop_front().expect("checked front");
@@ -1301,6 +1303,9 @@ impl NvencEncoder {
         let Some(enc_fn) = self.api.fn_list.nv_enc_encode_picture else {
             return Ok(());
         };
+        if let Some(ev) = self.eos_event {
+            let _ = unsafe { ResetEvent(ev) };
+        }
         let mut pic = NvEncPicParams {
             version: NV_ENC_PIC_PARAMS_VER,
             encode_pic_flags: NV_ENC_PIC_FLAG_EOS,
@@ -1314,10 +1319,39 @@ impl NvencEncoder {
         Ok(())
     }
 
-    fn task_ready(&self, task_idx: usize) -> bool {
-        match self.tasks[task_idx].event {
+    fn front_ready(&mut self) -> bool {
+        let Some(front) = self.pending.front_mut() else {
+            return false;
+        };
+        if front.ready {
+            return true;
+        }
+        let signaled = match self.tasks[front.task_idx].event {
             Some(ev) => unsafe { WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 },
             None => true,
+        };
+        if signaled {
+            front.ready = true;
+        }
+        signaled
+    }
+
+    fn wait_front(&mut self, timeout_ms: u32) -> Result<(), String> {
+        let Some(front) = self.pending.front_mut() else {
+            return Ok(());
+        };
+        if front.ready {
+            return Ok(());
+        }
+        let Some(ev) = self.tasks[front.task_idx].event else {
+            front.ready = true;
+            return Ok(());
+        };
+        if unsafe { WaitForSingleObject(ev, timeout_ms) == WAIT_OBJECT_0 } {
+            front.ready = true;
+            Ok(())
+        } else {
+            Err("NVENC async completion timed out".into())
         }
     }
 
@@ -1370,7 +1404,9 @@ impl NvencEncoder {
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
         while let Some(frame) = self.pending.pop_front() {
-            let _ = self.wait_task(frame.task_idx, 2_000);
+            if !frame.ready {
+                let _ = self.wait_task(frame.task_idx, 2_000);
+            }
             self.release_task(frame);
         }
         self.unregister_all_inputs();
